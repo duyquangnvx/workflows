@@ -1,0 +1,76 @@
+name: release-branch
+description: >-
+  Classifies the branch a release runs on as the Trunk, a Line's release/<line> or next,
+  and fails when Changesets' baseBranch is not the Trunk or the branch's pre mode is wrong:
+  next must be in pre mode with tag beta, the Trunk and release/<line> must not.
+
+inputs:
+  trunk:
+    description: The Trunk.
+    required: true
+  branch:
+    description: The branch the release runs on.
+    default: ${{ github.ref_name }}
+  working-directory:
+    description: Directory of the project holding .changeset/.
+    default: .
+
+outputs:
+  kind:
+    description: trunk, line or next.
+    value: ${{ steps.classify.outputs.kind }}
+  dist-tag:
+    description: The dist-tag a Line publishes to, release-<line>; empty on the Trunk and next.
+    value: ${{ steps.classify.outputs.dist-tag }}
+
+runs:
+  using: composite
+  steps:
+    - id: classify
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        TRUNK: ${{ inputs.trunk }}
+        BRANCH: ${{ inputs.branch }}
+      run: |
+        set -euo pipefail
+        fail() {
+          echo "::error title=release::$1"
+          exit 1
+        }
+
+        dist_tag=
+        if [[ "$BRANCH" == "$TRUNK" ]]; then
+          kind=trunk
+        elif [[ "$BRANCH" =~ ^release/(0\.[0-9]+|[1-9][0-9]*)$ ]]; then
+          kind=line
+          dist_tag="release-${BASH_REMATCH[1]}"
+        elif [[ "$BRANCH" == next ]]; then
+          kind=next
+        else
+          fail "release runs on the Trunk $TRUNK, release/<line> or next, not on $BRANCH"
+        fi
+
+        base=$(jq -er '.baseBranch // "main"' .changeset/config.json) \
+          || fail "cannot read .changeset/config.json: is Changesets set up?"
+        [[ "$base" == "$TRUNK" ]] \
+          || fail ".changeset/config.json baseBranch is $base, but the Trunk input is $TRUNK"
+
+        pre_mode=none
+        pre_tag=
+        if [[ -f .changeset/pre.json ]]; then
+          pre_mode=$(jq -er .mode .changeset/pre.json) || fail "cannot read .changeset/pre.json"
+          pre_tag=$(jq -er .tag .changeset/pre.json) || fail "cannot read .changeset/pre.json"
+        fi
+        if [[ "$kind" == next ]]; then
+          [[ "$pre_mode" == pre && "$pre_tag" == beta ]] \
+            || fail "next must be in pre mode with tag beta: run pnpm changeset pre enter beta on next"
+        elif [[ "$pre_mode" == pre ]]; then
+          fail "$BRANCH must not be in pre mode: betas run on next"
+        fi
+
+        echo "$BRANCH releases as $kind${dist_tag:+ onto dist-tag $dist_tag}"
+        {
+          echo "kind=$kind"
+          echo "dist-tag=$dist_tag"
+        } >> "$GITHUB_OUTPUT"
