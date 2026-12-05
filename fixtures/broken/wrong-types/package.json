@@ -3,6 +3,11 @@
   "version": "1.0.0",
   "description": "A dual package whose one CommonJS .d.ts also answers import, so ESM consumers get CJS types.",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/duyquangnvx/workflows",
+    "directory": "fixtures/broken/wrong-types"
+  },
   "exports": {
     ".": {
       "types": "./lib/index.d.ts",

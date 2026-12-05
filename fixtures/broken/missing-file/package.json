@@ -3,6 +3,11 @@
   "version": "1.0.0",
   "description": "Exports ./util, but files leaves lib/util.js out of the tarball.",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/duyquangnvx/workflows",
+    "directory": "fixtures/broken/missing-file"
+  },
   "type": "module",
   "exports": {
     ".": "./lib/index.js",

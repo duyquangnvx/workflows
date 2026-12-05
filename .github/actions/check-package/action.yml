@@ -1,7 +1,7 @@
 name: check-package
 description: >-
-  Packs each publishable package of a set-up pnpm project and checks the tarball with
-  publint, and with attw when the tarball has type declarations. Fails naming each package
+  Packs each publishable package of a set-up pnpm project and checks the tarball: its
+  package.json has a repository.url, publint passes, and attw passes when it has type declarations. Fails naming each package
   and the check it fails.
 
 inputs:
@@ -60,7 +60,7 @@ runs:
         }
 
         check_package() {
-          local dir=$1 pkg dest out tgzs tgz files manifest profile
+          local dir=$1 pkg dest out tgzs tgz files manifest profile repository
           pkg=$(jq -er 'select(.name != null) | "\(.name)@\(.version)"' "$dir/package.json" 2> /dev/null) || pkg=$dir
           printf '## %s\n\n' "$pkg" >> "$REPORT"
 
@@ -80,6 +80,13 @@ runs:
           if ! files=$(tar -tzf "$tgz" 2>&1) || ! manifest=$(tar -xOzf "$tgz" package/package.json 2>&1); then
             fail "$pkg" "reading the tarball" "${manifest:-$files}"
             return
+          fi
+
+          repository=$(jq -c '.repository // null' <<< "$manifest")
+          if jq -e '.url | type == "string" and . != ""' <<< "$repository" > /dev/null 2>&1; then
+            echo "- repository.url: passed" >> "$REPORT"
+          else
+            fail "$pkg" repository.url "the packed package.json's repository is $repository: npm provenance requires repository.url to name the repository the package is published from, so set \"repository\": {\"type\": \"git\", \"url\": \"<the repository's https URL>\"}"
           fi
 
           check "$pkg" publint pnpm dlx "$PUBLINT" run "$tgz" --strict
