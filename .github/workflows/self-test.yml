@@ -56,6 +56,12 @@ jobs:
               @fixture/wrong-types@1.0.0: - publint: passed
               @fixture/wrong-types@1.0.0: - attw --profile node16: **failed**
               @fixture/wrong-types@1.0.0: Import resolved to a CommonJS type declaration file, but an ESM JavaScript file.
+          - fixture: fixtures/broken/pack-fails
+            outcome: failure
+            expect: |
+              @fixture/pack-fails-bad@1.0.0: - pnpm pack: **failed**
+              @fixture/pack-fails-bad@1.0.0: prepack: build output missing
+              @fixture/pack-fails-ok@1.0.0: - publint: passed
     steps:
       - uses: actions/checkout@v7
         with:

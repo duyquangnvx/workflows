@@ -1,0 +1,9 @@
+{
+  "name": "@fixture/pack-fails-ok",
+  "version": "1.0.0",
+  "description": "Packs and passes, proving check-package goes on after another package fails to pack.",
+  "license": "MIT",
+  "type": "module",
+  "exports": "./lib/index.js",
+  "files": ["lib"]
+}

@@ -1,0 +1,12 @@
+{
+  "name": "@fixture/pack-fails-bad",
+  "version": "1.0.0",
+  "description": "Its prepack script fails, so pnpm pack fails.",
+  "license": "MIT",
+  "type": "module",
+  "exports": "./lib/index.js",
+  "files": ["lib"],
+  "scripts": {
+    "prepack": "echo 'prepack: build output missing' >&2 && exit 1"
+  }
+}
