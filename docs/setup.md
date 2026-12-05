@@ -1,6 +1,6 @@
 # Set up a Consumer
 
-How a repo becomes a Consumer of these workflows. The Consumer's agent does the [steps in the repo](#in-the-repo) itself, in order, each ending on a "done when" it can check. The [steps outside the repo](#outside-the-repo) change settings on GitHub and npmjs.com; they are the user's, by hand, for now. The [setup check](#check-the-setup) reports which steps are still missing.
+How a repo becomes a Consumer of these workflows. The Consumer's agent does the [steps in the repo](#in-the-repo) itself, in order, each ending on a "done when" it can check. The [steps outside the repo](#outside-the-repo) change settings on GitHub and npmjs.com: the setup script makes the GitHub ones with [`--apply`](#apply-the-github-settings), and the user does npm's by hand for now. The [setup check](#check-the-setup) reports which steps are still missing.
 
 ## In the repo
 
@@ -84,21 +84,19 @@ Done when: `AGENTS.md` has no release instructions beyond those lines, and they 
 
 ## Outside the repo
 
-The user does these by hand for now; the [setup check](#check-the-setup) reports each of them. Each needs the caller workflows above in place.
+The [setup check](#check-the-setup) reports each of these. Each needs the caller workflows above in place.
 
-1. In the repository's settings, under Actions > General, allow GitHub Actions to create and approve pull requests.
-2. In a public repo, create the GitHub Environment `release` with yourself as required reviewer, and allow the Trunk, `release/*` and `next` as its deployment branches. GitHub rejects a publish job from a branch the Environment does not allow, so a Line or a Prerelease would fail to publish. GitHub Free gives a private repo no Environments, so there the Version PR merge is the only gate.
-3. Make the token that [`version-pr-token`](release.md#inputs) describes, and save it as the repository secret `VERSION_PR_TOKEN`.
-4. On npmjs.com, add a Trusted Publisher to each package, under its Settings:
+1. On GitHub: let Actions create and approve pull requests, give a public repo the Environment `release`, and save the secret `VERSION_PR_TOKEN`. The setup script does these with [`--apply`](#apply-the-github-settings).
+2. On npmjs.com, by hand for now, add a Trusted Publisher to each package, under its Settings:
    - Repository: the Consumer. Workflow filename: the caller workflow's, such as `release.yml`, not this repository's `release.yml`. npm checks the workflow the run started from, and both it and the called workflow need `id-token: write`.
    - Environment: `release` in a public repo, empty otherwise.
    - Allow `npm publish`, not only `npm stage publish`.
    - npm does not validate a Trusted Publisher when it is saved, so a mistake shows only as a failed publish. A new Trusted Publisher expires unless it publishes within 2 days, so add it when a Release is ready to merge.
-5. A package npm does not have yet can't take a Trusted Publisher: publish its first version by hand, then add its Trusted Publisher.
+3. A package npm does not have yet can't take a Trusted Publisher: publish its first version by hand, then add its Trusted Publisher.
 
 ## Check the setup
 
-[`scripts/setup-consumer.sh`](../scripts/setup-consumer.sh), run from inside the Consumer's checkout, reports each step as `ok`, `missing` or `unknown`, with what to do, and changes nothing on GitHub or npm. Fetch and run it at `v1`:
+[`scripts/setup-consumer.sh`](../scripts/setup-consumer.sh), run from inside the Consumer's checkout, reports each step as `ok`, `missing` or `unknown`, with what to do, and changes nothing on GitHub or npm unless given [`--apply`](#apply-the-github-settings). Fetch and run it at `v1`:
 
 ```sh
 bash <(gh api 'repos/duyquangnvx/workflows/contents/scripts/setup-consumer.sh?ref=v1' -H 'Accept: application/vnd.github.raw')
@@ -111,3 +109,19 @@ It needs `gh` logged in, `git`, `node`, `pnpm` and `npm`, and reads:
 - each Publishable package, from `pnpm -r ls`: whether its registry has it, and if so whether a Trusted Publisher names this repository, the release caller and, in a public repo, the Environment `release`. npm shows Trusted Publishers only to a logged-in maintainer, so without `npm login` that step is `unknown`.
 
 It exits 0 when every step is `ok`, 1 while one is `missing`, 3 when none is missing but one is `unknown`, and 2 when it cannot run, such as on a usage error or when `gh` cannot read `origin`, so a Consumer can list it under its `## Verify`.
+
+### Apply the GitHub settings
+
+With `--apply`, the script first makes each GitHub step the report would name `missing`, then reports as above. It needs admin access to the repository and leaves npm alone. An agent asks the user before running it.
+
+- It lets GitHub Actions create and approve pull requests, keeping the repository's default workflow permissions.
+- In a public repo, it creates the Environment `release` with the user `gh` is logged in as for required reviewer, who may approve their own runs, and adds the Trunk, `release/*` and `next` as its deployment branches. GitHub rejects a publish job from a branch the Environment does not allow, so a Line or a Prerelease would fail to publish. To an Environment that exists, it adds only what is missing: a reviewer when it has none, branch policies where it allows every branch or protected branches, and the branches it lacks. GitHub Free gives a private repo no Environments, so there the Version PR merge is the only gate, and the script creates none.
+- It saves the token on stdin as the repository secret `VERSION_PR_TOKEN`: the user makes the token that [`version-pr-token`](release.md#inputs) describes. Without a token on stdin it saves none, and the report still names the secret `missing`.
+
+It changes only steps that are missing, so running it again changes nothing. A step it lacks the access to change stays in the report as it was, and a failed request stops it with exit status 2, naming the request.
+
+The token should reach neither the agent nor the shell history, so an agent runs `--apply` without one and asks the user to run this line, which waits for the token to be pasted, then Enter:
+
+```sh
+read -rs TOKEN && printf %s "$TOKEN" | bash <(gh api 'repos/duyquangnvx/workflows/contents/scripts/setup-consumer.sh?ref=v1' -H 'Accept: application/vnd.github.raw') --apply
+```
