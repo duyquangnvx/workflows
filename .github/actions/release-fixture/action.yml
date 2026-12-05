@@ -1,0 +1,72 @@
+name: release-fixture
+description: >-
+  Self-test only. Signs in to the Verdaccio service on localhost:4873, checks it has none of
+  the fixture's packages, copies the fixture into a git repository of its own whose origin is
+  a throwaway bare one, and sets the project up.
+
+inputs:
+  fixture:
+    description: Fixture directory to copy.
+    required: true
+  path:
+    description: Where to put the fixture's repository, inside the workspace.
+    required: true
+  packages:
+    description: Space-separated names of the fixture's publishable packages.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Sign in to Verdaccio
+      shell: bash
+      run: |
+        set -euo pipefail
+        for _ in $(seq 30); do
+          curl -sf http://localhost:4873/-/ping > /dev/null && break
+          sleep 1
+        done
+        token=$(curl -sf -X PUT -H 'content-type: application/json' \
+          -d '{"name":"ci","password":"ci-password"}' \
+          http://localhost:4873/-/user/org.couchdb.user:ci | jq -er .token)
+        echo "::add-mask::$token"
+        # pnpm reads no environment variables in a project .npmrc, so the token goes in ~/.npmrc.
+        echo "//localhost:4873/:_authToken=$token" >> ~/.npmrc
+
+    - name: Assert the registry has none of the fixture's packages
+      shell: bash
+      env:
+        PACKAGES: ${{ inputs.packages }}
+      run: |
+        set -euo pipefail
+        for pkg in $PACKAGES; do
+          status=$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:4873/${pkg/\//%2f}")
+          if [[ "$status" != 404 ]]; then
+            echo "::error::Verdaccio answers $status for $pkg, expected 404: the name may exist on npmjs.org, which Verdaccio proxies"
+            exit 1
+          fi
+        done
+
+    - name: Make the fixture its own repository with a throwaway origin
+      shell: bash
+      env:
+        FIXTURE: ${{ inputs.fixture }}
+        DEST: ${{ inputs.path }}
+      run: |
+        set -euo pipefail
+        mkdir -p "$(dirname "$DEST")"
+        cp -R "$FIXTURE" "$DEST"
+        origin="$RUNNER_TEMP/origin-$(basename "$DEST").git"
+        git init -q --bare -b main "$origin"
+        cd "$DEST"
+        git init -q -b main
+        git config user.name ci
+        git config user.email ci@example.invalid
+        git add -A
+        git commit -q -m "chore: fixture"
+        git remote add origin "$origin"
+        git push -q origin main
+
+    - uses: ./.github/actions/setup
+      with:
+        working-directory: ${{ inputs.path }}
