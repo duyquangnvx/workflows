@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Tests setup-consumer.sh through its CLI, with gh, npm, pnpm and curl replaced by stubs that answer canned output.
 set -uo pipefail
 
 script="$(cd "$(dirname "$0")" && pwd)/setup-consumer.sh"
@@ -7,7 +6,7 @@ readonly script
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 failures=0
-current=""
+case_name=""
 
 stub_key() {
   printf '%s' "$1" | tr -c 'A-Za-z0-9' '_'
@@ -44,7 +43,7 @@ EOF
 }
 
 new_case() {
-  current=$1
+  case_name=$1
   local dir="$work/case$((++case_count))"
   repo="$dir/repo"
   stubs="$dir/stubs"
@@ -164,7 +163,7 @@ expect_call() {
 }
 
 fail() {
-  echo "FAIL [$current]: $1"
+  echo "FAIL [$case_name]: $1"
   local line
   while IFS= read -r line; do
     echo "    | $line"
@@ -272,7 +271,7 @@ rm "$stubs/gh/$(stub_key "api repos/acme/widget/environments/release").code"
 rm "$stubs/npm/$(stub_key "$ATTESTATIONS_FIELD").code"
 run_report
 expect_exit 0
-expect_line ok "Environment release: not needed in a private repo"
+expect_line n/a "Environment release: not applicable in a private repo"
 expect_line ok "@acme/widget: latest version published by Trusted Publishing from GitHub Actions"
 
 new_case "a repo without the secret VERSION_PR_TOKEN is missing it"
@@ -471,7 +470,7 @@ answer_repo_view PRIVATE ADMIN
 run_report --apply
 expect_exit 0
 grep -qF environments "$stubs/calls.log" && fail "expected no Environment call, got: $(cat "$stubs/calls.log")"
-expect_line ok "Environment release: not needed in a private repo"
+expect_line n/a "Environment release: not applicable in a private repo"
 
 new_case "--apply changes nothing it lacks admin access for"
 answer_repo_view PUBLIC WRITE

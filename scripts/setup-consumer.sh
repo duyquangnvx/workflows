@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Reports which steps of a Consumer's setup are missing, run from inside the Consumer's checkout; with --apply,
-# first makes the missing GitHub settings. See docs/setup.md.
 set -uo pipefail
 
 readonly WORKFLOWS_REPO="duyquangnvx/workflows"
@@ -191,6 +189,10 @@ branch_policy_names() {
   json '(d.branch_policies || []).filter((p) => (p.type || "branch") === "branch").map((p) => p.name)'
 }
 
+deployment_branches() {
+  printf '%s\n' "$trunk" "${LINE_AND_PRERELEASE_BRANCHES[@]}"
+}
+
 join() {
   local separator=$1 result=$2
   shift 2
@@ -276,12 +278,13 @@ apply_actions_approve_prs() {
 }
 
 check_environment() {
-  local step="Environment $ENVIRONMENT" branches=("$trunk" "${LINE_AND_PRERELEASE_BRANCHES[@]}") problems=() absent=()
+  local step="Environment $ENVIRONMENT" branches=() problems=() absent=()
   local environment policies reviewers policy names branch rc listed
   if [[ "$visibility" != PUBLIC ]]; then
-    report ok "$step: not needed in a ${visibility,,} repo"
+    report n/a "$step: not applicable in a ${visibility,,} repo"
     return
   fi
+  mapfile -t branches < <(deployment_branches)
   listed=$(join ", " "${branches[@]}")
   environment=$(api_get "repos/$repo/environments/$ENVIRONMENT")
   rc=$?
@@ -326,30 +329,32 @@ viewer_id() {
 }
 
 apply_environment() {
-  local step="Environment $ENVIRONMENT" path="repos/$repo/environments/$ENVIRONMENT" current="null" response put rc names branch me
+  local step="Environment $ENVIRONMENT" path="repos/$repo/environments/$ENVIRONMENT" existing="null" response put rc names branch me
+  local branches=()
   require_admin "$step" change || return
   response=$(api_get "$path")
   rc=$?
   if (( rc == 0 )); then
-    current=$response
+    existing=$response
   elif (( rc != GET_NOT_FOUND )); then
     die "$response"
   fi
-  put=$(node -e "$ENVIRONMENT_PUT_PROGRAM" <<< "$current") || die "expected GET $path to give JSON, got: $current"
+  put=$(node -e "$ENVIRONMENT_PUT_PROGRAM" <<< "$existing") || die "expected GET $path to give JSON, got: $existing"
   if [[ "$put" == needs-reviewer ]]; then
     me=$(viewer_id) || exit "$EXIT_ERROR"
-    put=$(node -e "$ENVIRONMENT_PUT_PROGRAM" "$me" <<< "$current") || die "expected GET $path to give JSON, got: $current"
+    put=$(node -e "$ENVIRONMENT_PUT_PROGRAM" "$me" <<< "$existing") || die "expected GET $path to give JSON, got: $existing"
   fi
   if [[ -n "$put" ]]; then
     api_write PUT "$path" "make $step with a required reviewer and deployment branch policies" --input - <<< "$put"
   fi
   response=$(api_get "$path/deployment-branch-policies?per_page=$PER_PAGE") || die "${response:-GET $path/deployment-branch-policies found nothing}"
   names=$(branch_policy_names <<< "$response")
-  for branch in "$trunk" "${LINE_AND_PRERELEASE_BRANCHES[@]}"; do
+  mapfile -t branches < <(deployment_branches)
+  for branch in "${branches[@]}"; do
     grep -qxF -- "$branch" <<< "$names" && continue
     api_write POST "$path/deployment-branch-policies" "allow $branch to deploy to $step" -f "name=$branch" -f type=branch
   done
-  applied "$step: required reviewer, deployment branches $(join ", " "$trunk" "${LINE_AND_PRERELEASE_BRANCHES[@]}")"
+  applied "$step: required reviewer, deployment branches $(join ", " "${branches[@]}")"
 }
 
 check_version_pr_token() {
@@ -437,16 +442,20 @@ add_publisher() {
     "${args[*]}" "         if you already added it, it shows here after the first Release from CI ($APPLY_DOC)"
 }
 
+publisher_unknown() {
+  printf 'unknown\n%s' "$1: Trusted Publisher unknown: $2"
+}
+
 # A package's Trusted Publisher is not readable without npm's one-time password, so this reads who published its
 # latest version: Trusted Publishing from GitHub Actions, and in a public repo the provenance naming the workflow.
 publisher_verdict() {
   local name=$1 dir=$2 registry host out publisher url source wanted=".github/workflows/$release_workflow"
   if ! registry=$(package_registry "$name" "$dir"); then
-    printf 'unknown\n%s' "$name: Trusted Publisher unknown: $registry"
+    publisher_unknown "$name" "$registry"
     return
   fi
   if ! host=$(registry_host "$registry"); then
-    printf 'unknown\n%s' "$name: Trusted Publisher unknown: expected its registry to be a URL, got '$registry'"
+    publisher_unknown "$name" "expected its registry to be a URL, got '$registry'"
     return
   fi
   if [[ "$host" != "$NPMJS_HOST" ]]; then
@@ -457,12 +466,12 @@ publisher_verdict() {
     if [[ $(npm_error_code "$out") == E404 ]]; then
       printf 'unpublished\n%s' "$name: never published, so it cannot take a Trusted Publisher; publish its first version by hand from $(dir_label "$dir"), then run this with --apply for the line that adds one ($APPLY_DOC)"
     else
-      printf 'unknown\n%s' "$name: npm view failed: $(npm_error_summary "$out")"
+      publisher_unknown "$name" "npm view failed: $(npm_error_summary "$out")"
     fi
     return
   fi
   if ! publisher=$(npm_field "$out" 2> "$scratch/stderr"); then
-    printf 'unknown\n%s' "$name: Trusted Publisher unknown: $(stderr_line)"
+    publisher_unknown "$name" "$(stderr_line)"
     return
   fi
   if [[ "$publisher" != github ]]; then
@@ -474,11 +483,11 @@ publisher_verdict() {
     return
   fi
   if ! out=$(npm view "$name" dist.attestations.url "${NPM_READ_FLAGS[@]}" 2> /dev/null); then
-    printf 'unknown\n%s' "$name: Trusted Publisher unknown: npm view failed: $(npm_error_summary "$out")"
+    publisher_unknown "$name" "npm view failed: $(npm_error_summary "$out")"
     return
   fi
   if ! url=$(npm_field "$out" 2> "$scratch/stderr"); then
-    printf 'unknown\n%s' "$name: Trusted Publisher unknown: $(stderr_line)"
+    publisher_unknown "$name" "$(stderr_line)"
     return
   fi
   if [[ -z "$url" ]]; then
@@ -486,11 +495,11 @@ publisher_verdict() {
     return
   fi
   if ! out=$(curl -fsS "$url" 2> "$scratch/stderr"); then
-    printf 'unknown\n%s' "$name: Trusted Publisher unknown: GET $url failed: $(stderr_line)"
+    publisher_unknown "$name" "GET $url failed: $(stderr_line)"
     return
   fi
   if ! source=$(node -e "$PROVENANCE_PROGRAM" <<< "$out" 2> "$scratch/stderr"); then
-    printf 'unknown\n%s' "$name: Trusted Publisher unknown: $(stderr_line)"
+    publisher_unknown "$name" "$(stderr_line)"
     return
   fi
   if [[ "$source" == "$repo $wanted" ]]; then
@@ -526,7 +535,7 @@ first_publish_commands() {
 }
 
 stop_at_unpublished_packages() {
-  local packages name dir verdict unpublished=()
+  local packages name dir verdict entry unpublished=()
   packages=$(publishable_packages) || return 0
   [[ -n "$packages" ]] || return 0
   while IFS=$'\t' read -r name dir; do
@@ -534,9 +543,9 @@ stop_at_unpublished_packages() {
     [[ "${verdict%%$'\n'*}" != unpublished ]] || unpublished+=("$name"$'\t'"$dir")
   done <<< "$packages"
   (( ${#unpublished[@]} > 0 )) || return 0
-  for name in "${unpublished[@]}"; do
-    dir=${name#*$'\t'}
-    name=${name%%$'\t'*}
+  for entry in "${unpublished[@]}"; do
+    dir=${entry#*$'\t'}
+    name=${entry%%$'\t'*}
     printf '%-8s %s\n' stopped "$name: never published, so it cannot take a Trusted Publisher. Publish its first version yourself, from the Trunk, logged in to npm:"
     first_publish_commands "$dir"
   done
@@ -560,9 +569,9 @@ check_publishable_packages() {
 }
 
 apply_if_missing() {
-  local check=$1 apply=$2
+  local check=$1 apply_step=$2
   ("$check") > /dev/null
-  (( $? != EXIT_MISSING )) || "$apply"
+  (( $? != EXIT_MISSING )) || "$apply_step"
 }
 
 parse_args() {
