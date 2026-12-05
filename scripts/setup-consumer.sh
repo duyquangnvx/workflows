@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Reports which steps of a Consumer's setup are missing, run from inside the Consumer's checkout; with --apply,
-# first makes the missing GitHub settings and Trusted Publishers. See docs/setup.md.
+# first makes the missing GitHub settings. See docs/setup.md.
 set -uo pipefail
 
 readonly WORKFLOWS_REPO="duyquangnvx/workflows"
@@ -16,7 +16,7 @@ readonly SECRET="VERSION_PR_TOKEN"
 readonly DEFAULT_TRUNK="main"
 readonly RELEASE_BRANCHES=("release/*" "next")
 # npm refuses every command in a project whose devEngines names another package manager, such as pnpm;
-# --force makes that a warning and changes nothing else for npm view, npm trust list and npm trust github.
+# --force makes that a warning and changes nothing else for npm view and npm trust github.
 readonly NPM_FORCE=--force
 readonly NPM_READ_FLAGS=(--json "$NPM_FORCE")
 
@@ -37,39 +37,34 @@ if (Array.isArray(value)) value.forEach((x) => console.log(show(x)));
 else if (value !== null && value !== undefined) console.log(show(value));
 '
 
-# Prints "ok" when one of the Trusted Publishers on stdin names repository argv[1], workflow file argv[2] and
-# Environment argv[3] (empty for none) and allows npm publish; otherwise "missing", a tab, and those found.
-# npm trust list --json prints one JSON object per Trusted Publisher, one after another, not an array:
-# https://github.com/npm/cli/blob/latest/lib/trust-cmd.js
-readonly TRUST_PROGRAM='
+# Prints the repository (owner/name) and workflow path of the SLSA provenance among the npm attestations on stdin:
+# https://github.com/npm/registry/blob/main/docs/attestations.md, https://slsa.dev/spec/v1.0/provenance and
+# https://slsa-framework.github.io/github-actions-buildtypes/workflow/v1
+readonly PROVENANCE_PROGRAM='
 const text = require("fs").readFileSync(0, "utf8");
-const [repository, file, environment] = process.argv.slice(1);
-const values = [];
-let depth = 0, start = 0, inString = false, escaped = false;
-for (let i = 0; i < text.length; i++) {
-  const ch = text[i];
-  if (inString) {
-    if (escaped) escaped = false;
-    else if (ch === "\\") escaped = true;
-    else if (ch === "\"") inString = false;
-  } else if (ch === "\"") inString = true;
-  else if (ch === "{" || ch === "[") {
-    if (depth++ === 0) start = i;
-  } else if (ch === "}" || ch === "]") {
-    if (--depth === 0) values.push(JSON.parse(text.slice(start, i + 1)));
-  } else if (depth === 0 && ch.trim() !== "") {
-    console.error("expected JSON objects from npm trust list, got: " + text.slice(0, 300));
-    process.exit(1);
-  }
+const fail = (message) => {
+  console.error(message);
+  process.exit(1);
+};
+let attestations;
+try {
+  attestations = JSON.parse(text).attestations || [];
+} catch (error) {
+  fail("expected JSON attestations, got: " + text.slice(0, 300));
 }
-const publishers = values.flat();
-const publishes = (p) => !Array.isArray(p.permissions) || p.permissions.includes("createPackage");
-const describe = (p) => p.type !== "github"
-  ? p.type + " " + p.id
-  : [p.repository, p.file, p.environment || "(no Environment)"].join(" ") + (publishes(p) ? "" : " (stage publish only)");
-const match = publishers.some((p) => p.type === "github" && p.repository === repository && p.file === file
-  && (p.environment || "") === environment && publishes(p));
-console.log(match ? "ok" : "missing\t" + publishers.map(describe).join("; "));
+const slsa = attestations.find((a) => a.predicateType === "https://slsa.dev/provenance/v1");
+if (!slsa) fail("expected a SLSA provenance attestation, found: " + attestations.map((a) => a.predicateType).join(", "));
+let workflow;
+try {
+  const statement = JSON.parse(Buffer.from(slsa.bundle.dsseEnvelope.payload, "base64").toString("utf8"));
+  workflow = statement.predicate.buildDefinition.externalParameters.workflow;
+} catch (error) {
+  fail("expected the SLSA provenance to name its workflow: " + error.message);
+}
+if (!workflow || typeof workflow.repository !== "string" || typeof workflow.path !== "string") {
+  fail("expected the SLSA provenance to name a workflow repository and path, got: " + JSON.stringify(workflow));
+}
+console.log(workflow.repository.replace(/^https:\/\/github\.com\//, "") + " " + workflow.path);
 '
 
 missing_count=0
@@ -97,8 +92,8 @@ Usage: setup-consumer.sh [--apply] [--workflow <file>]
 Reports each step of this Consumer's setup as ok, missing or unknown, changing nothing unless --apply.
 Run it from inside the Consumer's checkout; it reads origin, the GitHub repository and npm.
 
-  --apply            first make the missing GitHub settings and Trusted Publishers, then report;
-                     a package never published stops it with the commands that publish it
+  --apply            first make the missing GitHub settings, then report; a package never
+                     published stops it with the commands that publish it
   --workflow <file>  the caller workflow that calls release.yml, in .github/workflows/
                      (default: $DEFAULT_RELEASE_WORKFLOW); its Trusted Publishers must name it
 
@@ -386,46 +381,69 @@ npm_error_summary() {
   json 'd.error && d.error.summary' <<< "$1" 2> /dev/null || tr '\n' ' ' <<< "$1"
 }
 
-# Prints the Trusted Publisher every Publishable package needs, as the report names it.
-wanted_publisher() {
-  if [[ "$visibility" == PUBLIC ]]; then
-    printf '%s' "$repo, $release_workflow, Environment $ENVIRONMENT"
-  else
-    printf '%s' "$repo, $release_workflow, no Environment"
-  fi
+# npm view prints a field's value as JSON, inside an array on npm 12, and nothing when the version lacks the field.
+npm_field() {
+  [[ -n "${1//[[:space:]]/}" ]] || return 0
+  json 'Array.isArray(d) ? d[0] : d' <<< "$1"
 }
 
+# Prints what the user does to add package argv[1]'s Trusted Publisher, with the line they run.
+add_publisher() {
+  local want args=(npm trust github "$1" --file "$release_workflow" --repo "$repo")
+  if [[ "$visibility" == PUBLIC ]]; then
+    want="$repo, $release_workflow, Environment $ENVIRONMENT"
+    args+=(--env "$ENVIRONMENT")
+  else
+    want="$repo, $release_workflow, no Environment"
+  fi
+  args+=(--allow-publish --yes "$NPM_FORCE")
+  printf '%s\n  %s\n%s' "add a Trusted Publisher for $want by running this in your terminal, where npm asks for its one-time password:" \
+    "${args[*]}" "         if you already added it, it shows here after the first Release from CI ($APPLY_DOC)"
+}
+
+# A package's Trusted Publisher is not readable without npm's one-time password, so this reads who published its
+# latest version: Trusted Publishing from GitHub Actions, and in a public repo the provenance naming the workflow.
 check_package_publisher() {
-  local name=$1 path=$2 out environment="" want verdict found
+  local name=$1 path=$2 out url source wanted=".github/workflows/$release_workflow"
   never_published=false
-  if ! out=$(npm view "$name" name "${NPM_READ_FLAGS[@]}" 2> /dev/null); then
+  if ! out=$(npm view "$name" _npmUser.trustedPublisher.id "${NPM_READ_FLAGS[@]}" 2> /dev/null); then
     if [[ $(npm_error_code "$out") == E404 ]]; then
       never_published=true
-      report missing "$name: never published, so it cannot take a Trusted Publisher; publish its first version by hand from $path, then run this with --apply ($APPLY_DOC)"
+      report missing "$name: never published, so it cannot take a Trusted Publisher; publish its first version by hand from $path, then run this with --apply for the line that adds one ($APPLY_DOC)"
     else
       report unknown "$name: npm view failed: $(npm_error_summary "$out")"
     fi
     return
   fi
-  [[ "$visibility" != PUBLIC ]] || environment=$ENVIRONMENT
-  want=$(wanted_publisher)
-  if ! out=$(npm trust list "$name" "${NPM_READ_FLAGS[@]}" 2> /dev/null); then
-    case $(npm_error_code "$out") in
-      E401) report unknown "$name: Trusted Publisher unknown: needs npm login; run npm login, then this again" ;;
-      EOTP) report unknown "$name: Trusted Publisher unknown: needs an npm one-time password; run npm trust list $name yourself and look for $want" ;;
-      *) report unknown "$name: Trusted Publisher unknown: npm trust list failed: $(npm_error_summary "$out")" ;;
-    esac
+  if [[ $(npm_field "$out") != github ]]; then
+    report missing "$name: latest version not published by Trusted Publishing; $(add_publisher "$name")"
     return
   fi
-  if ! verdict=$(node -e "$TRUST_PROGRAM" "$repo" "$release_workflow" "$environment" <<< "$out" 2> "$scratch/stderr"); then
+  if [[ "$visibility" != PUBLIC ]]; then
+    report ok "$name: latest version published by Trusted Publishing from GitHub Actions (which workflow is not checked in a ${visibility,,} repo)"
+    return
+  fi
+  if ! out=$(npm view "$name" dist.attestations.url "${NPM_READ_FLAGS[@]}" 2> /dev/null); then
+    report unknown "$name: Trusted Publisher unknown: npm view failed: $(npm_error_summary "$out")"
+    return
+  fi
+  url=$(npm_field "$out")
+  if [[ -z "$url" ]]; then
+    report missing "$name: latest version published by Trusted Publishing without provenance, which would name its repo and workflow; $(add_publisher "$name")"
+    return
+  fi
+  if ! out=$(curl -fsS "$url" 2> "$scratch/stderr"); then
+    report unknown "$name: Trusted Publisher unknown: GET $url failed: $(stderr_line)"
+    return
+  fi
+  if ! source=$(node -e "$PROVENANCE_PROGRAM" <<< "$out" 2> "$scratch/stderr"); then
     report unknown "$name: Trusted Publisher unknown: $(stderr_line)"
     return
   fi
-  if [[ "$verdict" == ok ]]; then
-    report ok "$name: Trusted Publisher $want"
+  if [[ "$source" == "$repo $wanted" ]]; then
+    report ok "$name: latest version published by Trusted Publishing from $source"
   else
-    found=${verdict#missing$'\t'}
-    report missing "$name: no Trusted Publisher for $want${found:+ (found: $found)}; run this with --apply ($APPLY_DOC)"
+    report missing "$name: latest version published by Trusted Publishing from $source, not $repo $wanted; $(add_publisher "$name")"
   fi
 }
 
@@ -441,30 +459,6 @@ load_packages() {
     || { failure="pnpm -r ls: $(stderr_line)"; return 1; }
 }
 
-# True when stdout is a terminal and one can be read, so npm can ask for a one-time password: npm asks only when its
-# stdin and stdout are both terminals.
-in_terminal() {
-  [[ -t 1 ]] && { : < /dev/tty; } 2> /dev/null
-}
-
-apply_package_publisher() {
-  local name=$1 args=(trust github "$1" --file "$release_workflow" --repo "$repo") out reason
-  [[ "$visibility" != PUBLIC ]] || args+=(--env "$ENVIRONMENT")
-  args+=(--allow-publish --yes)
-  if in_terminal; then
-    npm "${args[@]}" "$NPM_FORCE" < /dev/tty \
-      || die "npm ${args[*]} failed, as npm says above; expected it to add the Trusted Publisher $(wanted_publisher)"
-  elif ! out=$(npm "${args[@]}" "${NPM_READ_FLAGS[@]}" 2> /dev/null < /dev/null); then
-    case $(npm_error_code "$out") in
-      E401) reason="needs npm login; run npm login, then this again" ;;
-      EOTP) reason="needs an npm one-time password, which npm asks for only in a terminal; run this with --apply yourself, in a terminal" ;;
-      *) reason="$(npm_error_summary "$out"); expected it to add the Trusted Publisher $(wanted_publisher)" ;;
-    esac
-    die "npm ${args[*]} failed: $reason"
-  fi
-  applied "$name: Trusted Publisher $(wanted_publisher)"
-}
-
 # Prints the commands that publish a package's first version from directory argv[1], as the Release's publish job
 # would: built by the root build script, and public when the Changesets config says so.
 first_publish_commands() {
@@ -474,9 +468,8 @@ first_publish_commands() {
   printf '  %s\n' "npm login" "pnpm install && pnpm run --if-present build" "$publish"
 }
 
-# Adds the Trusted Publisher each published package lacks; then stops the script when a package was never published,
-# printing the commands that publish it.
-apply_package_publishers() {
+# Stops the script when a package was never published, printing the commands that publish it.
+stop_at_unpublished_packages() {
   local name path unpublished=()
   load_packages || return 0
   [[ -n "$packages" ]] || return 0
@@ -484,12 +477,7 @@ apply_package_publishers() {
     probing=true
     check_package_publisher "$name" "$path"
     probing=false
-    [[ "$last_status" == missing ]] || continue
-    if [[ "$never_published" == true ]]; then
-      unpublished+=("$name"$'\t'"$path")
-    else
-      apply_package_publisher "$name"
-    fi
+    [[ "$never_published" != true ]] || unpublished+=("$name"$'\t'"$path")
   done <<< "$packages"
   (( ${#unpublished[@]} > 0 )) || return 0
   for name in "${unpublished[@]}"; do
@@ -498,7 +486,7 @@ apply_package_publishers() {
     printf '%-8s %s\n' stopped "$name: never published, so it cannot take a Trusted Publisher. Publish its first version yourself, from the Trunk, logged in to npm:"
     first_publish_commands "$path"
   done
-  echo "then run this again with --apply to add the Trusted Publisher ($APPLY_DOC)."
+  echo "then run this again with --apply for the line that adds its Trusted Publisher ($APPLY_DOC)."
   exit "$EXIT_MISSING"
 }
 
@@ -567,7 +555,7 @@ main() {
     apply_if_missing check_actions_approve_prs apply_actions_approve_prs
     apply_if_missing check_environment apply_environment
     apply_if_missing check_version_pr_token apply_version_pr_token
-    apply_package_publishers
+    stop_at_unpublished_packages
   fi
 
   check_check_package_caller
