@@ -94,13 +94,13 @@ Its jobs run [Changesets' own sub-actions](https://github.com/changesets/action)
 1. `select-mode`: `version` while a Changeset is pending, `publish` while the registry lacks the current version of a Publishable package, `none` otherwise.
 2. `version`: opens or updates the Version PR, titled `chore: version packages`.
 3. `pack`: runs the root `build` script, if any, and packs what the registry lacks.
-4. `publish`, in the Environment: publishes those tarballs through Trusted Publishing, pushes each Release's tag and creates its GitHub Release. It then fails if origin lacks a tag at the published commit: Changesets only warns when it cannot push one, and a later run does not retry it, so push it with `git push origin <tag>` from that commit.
+4. `publish`, in the Environment: publishes those tarballs through Trusted Publishing, then pushes each Release's tag and creates a GitHub Release for it, with its changelog section as the notes. It then fails if origin lacks a tag at the published commit: Changesets only warns when it cannot push one, and a later run does not retry it, so push it with `git push origin <tag>` from that commit.
 
 A run with nothing to release ends after `select-mode`, without asking the Environment's reviewer. A rerun after a failed publish publishes only what the registry still lacks.
 
 ## Consumer setup
 
-The project uses pnpm 11.1.3 or later, which does Trusted Publishing itself.
+The project uses pnpm 11.1.3 or later. `pnpm publish` does Trusted Publishing itself, preferring it to a configured token since [11.0.7](https://github.com/pnpm/pnpm/releases/tag/v11.0.7) and alongside an `.npmrc` written by `actions/setup-node` since [11.1.3](https://github.com/pnpm/pnpm/releases/tag/v11.1.3).
 
 1. Add the caller workflow for `check-package` above.
 2. Add Changesets: `pnpm add -Dw @changesets/cli@^3`, then `pnpm changeset init`. In `.changeset/config.json`, set `"access": "public"` for public scoped packages.
@@ -123,6 +123,8 @@ The [`self-test`](.github/workflows/self-test.yml) workflow runs on every pull r
 
 - `fixtures/good/` must pass `check-package`, called through the reusable workflow as a consumer calls it.
 - Every fixture also runs through the [setup](.github/actions/setup/action.yml) and [check-package](.github/actions/check-package/action.yml) actions the workflow is made of, with the expected outcome and the report lines it must contain. A fixture in `fixtures/broken/` must fail with its fault named. A reusable workflow's failure fails its caller's run, so the expected failures run through the action, where `continue-on-error` can catch them.
-- `fixtures/release/pair` goes through `release`'s sub-actions against a [Verdaccio](https://verdaccio.org) registry in a service container, never npmjs.org, as a repository of its own whose origin is a throwaway local one. Applying its Changeset stands in for merging the Version PR, since `version` would open a real one. It must publish the bumped package and the unpublished one at their versions, tag both, and then find nothing left to release. The publish action pushes tags through the GitHub API, which would tag this repository, so the self-test pushes them to the throwaway origin itself.
+- `fixtures/release/pair` goes through `release`'s sub-actions against a [Verdaccio](https://verdaccio.org) registry in a service container, never npmjs.org, as a repository of its own whose origin is a throwaway local one. It must publish the bumped package and the unpublished one at their versions, tag both, and then find nothing left to release. The publish action pushes tags through the GitHub API, which would tag this repository, so the self-test pushes them to the throwaway origin itself.
+
+The self-test runs the actions and sub-actions, not `release.yml` itself: its job conditions, permissions, Environment and the `version` sub-action are checked only by `actionlint` and a consumer's first Release.
 
 The [`lint`](.github/workflows/lint.yml) workflow runs [`actionlint`](https://github.com/rhysd/actionlint) on every pull request; run it locally before pushing.
