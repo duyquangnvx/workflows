@@ -1,6 +1,6 @@
 # Set up a Consumer
 
-How a repo becomes a Consumer of these workflows. The Consumer's agent does the [steps in the repo](#in-the-repo) itself, in order, each ending on a "done when" it can check. The [steps outside the repo](#outside-the-repo) change settings on GitHub and npmjs.com: the setup script makes them with [`--apply`](#apply-the-missing-settings), run by the user, who also makes a never-published package's first publish. The [setup check](#check-the-setup) reports which steps are still missing.
+How a repo becomes a Consumer of these workflows. The Consumer's agent does the [steps in the repo](#in-the-repo) itself, in order, each ending on a "done when" it can check. The [steps outside the repo](#outside-the-repo) change settings on GitHub and npmjs.com: the setup script makes the GitHub ones with [`--apply`](#apply-the-missing-settings) and prints the line that adds each npm Trusted Publisher, which the user runs, as they make a never-published package's first publish. The [setup check](#check-the-setup) reports which steps are still missing.
 
 ## In the repo
 
@@ -87,10 +87,10 @@ Done when: `AGENTS.md` has no release instructions beyond those lines, and they 
 The [setup check](#check-the-setup) reports each of these. Each needs the caller workflows above in place.
 
 1. On GitHub: let Actions create and approve pull requests, give a public repo the Environment `release`, and save the secret `VERSION_PR_TOKEN`.
-2. On npmjs.com: give each Publishable package a Trusted Publisher naming the Consumer, its release caller and, in a public repo, the Environment `release`.
+2. On npmjs.com: give each Publishable package a Trusted Publisher naming the Consumer, its release caller and, in a public repo, the Environment `release`. The user runs the `npm trust github` line the setup script prints for it.
 3. A package npm does not have yet can't take a Trusted Publisher: the user publishes its first version by hand. The setup script stops at such a package and prints the commands for it.
 
-The setup script does all but the first publish with [`--apply`](#apply-the-missing-settings).
+The setup script makes the GitHub steps with [`--apply`](#apply-the-missing-settings).
 
 ## Check the setup
 
@@ -100,29 +100,32 @@ The setup script does all but the first publish with [`--apply`](#apply-the-miss
 bash <(gh api 'repos/duyquangnvx/workflows/contents/scripts/setup-consumer.sh?ref=v1' -H 'Accept: application/vnd.github.raw')
 ```
 
-It needs `gh` logged in, `git`, `node`, `pnpm` and `npm`, and reads:
+It needs `gh` logged in, `git`, `node`, `pnpm`, `npm` and `curl`, and reads:
 
 - the caller workflows of [step 2](#2-check-packages-on-pull-requests) and [step 5](#5-release-on-push), in `.github/workflows/`; pass `--workflow <file>` when the release caller is not `release.yml`, the name its Trusted Publishers must give;
 - the repository, from `origin`: whether Actions may create and approve pull requests, the Environment `release` with a required reviewer and the Trunk (the `baseBranch` of `.changeset/config.json`), `release/*` and `next` as deployment branches in a public repo, and the secret `VERSION_PR_TOKEN`, by name only. These need admin access to the repository;
-- each Publishable package, from `pnpm -r ls`: whether its registry has it, and if so whether a Trusted Publisher names this repository, the release caller and, in a public repo, the Environment `release`. npm shows Trusted Publishers only to a logged-in maintainer, so without `npm login` that step is `unknown`.
+- each Publishable package, from `pnpm -r ls`: whether its registry has it, and if so whether its latest version was published by Trusted Publishing from GitHub Actions and, in a public repo, from this repository's release caller, as the version's provenance names it. npm shows a package's Trusted Publishers only after a one-time password, so the check reads who published instead, needing no `npm login`: a Trusted Publisher added since the latest version shows as `ok` only after the first Release from CI. The provenance does not name the Environment, and a private repo's check does not name the workflow.
 
 It exits 0 when every step is `ok`, 1 while one is `missing`, 3 when none is missing but one is `unknown`, and 2 when it cannot run, such as on a usage error or when `gh` cannot read `origin`, so a Consumer can list it under its `## Verify`.
 
 ### Apply the missing settings
 
-With `--apply`, the script first makes each step outside the repo that the report would name `missing`, then reports as above. Its GitHub steps need admin access to the repository; its npm steps need the user's `npm login` and npm's one-time password, which npm asks for only in a terminal. So an agent asks the user before `--apply`, and the user runs it in their own terminal, with the [line below](#run---apply).
+With `--apply`, the script first makes each GitHub step the report would name `missing`, then reports as above. It needs admin access to the repository. An agent asks the user before running it.
 
 - It lets GitHub Actions create and approve pull requests, keeping the repository's default workflow permissions.
 - In a public repo, it creates the Environment `release` with the user `gh` is logged in as for required reviewer, who may approve their own runs, and adds the Trunk, `release/*` and `next` as its deployment branches. GitHub rejects a publish job from a branch the Environment does not allow, so a Line or a Prerelease would fail to publish. To an Environment that exists, it adds only what is missing: a reviewer when it has none, branch policies where it allows every branch or protected branches, and the branches it lacks. GitHub Free gives a private repo no Environments, so there the Version PR merge is the only gate, and the script creates none.
 - It saves the token on stdin as the repository secret `VERSION_PR_TOKEN`: the user makes the token that [`version-pr-token`](release.md#inputs) describes. Without a token on stdin it saves none, and the report still names the secret `missing`.
-- It gives each published package that lacks one a Trusted Publisher, with `npm trust github`: the Consumer as repository, the release caller as workflow file (npm checks the workflow the run started from, not this repository's `release.yml`), the Environment `release` in a public repo and none otherwise, allowing `npm publish`. npm does not validate a Trusted Publisher when it is saved, so a mistake shows only as a failed publish. A new Trusted Publisher expires unless it publishes within 2 days, so run `--apply` for it when a Release is ready to merge.
-- At a package npm does not have yet, it stops with exit status 1 before the report, after the steps above, and prints the commands that publish its first version from the Trunk: `npm login`, the root `build` script, then `pnpm publish` from the package's directory, with `--access public` when `.changeset/config.json` says `"access": "public"`. It adds that package nothing; running `--apply` again after the first publish adds its Trusted Publisher.
+- At a package npm does not have yet, it stops with exit status 1 before the report, after the steps above, and prints the commands that publish its first version from the Trunk: `npm login`, the root `build` script, then `pnpm publish` from the package's directory, with `--access public` when `.changeset/config.json` says `"access": "public"`. Running `--apply` again after the first publish goes on to the report.
 
-It changes only steps that are missing, so running it again changes nothing. A step it lacks the access to change stays in the report as it was, and a failed request stops it with exit status 2, naming the request. Run outside a terminal, it stops there with exit status 2 when npm wants a one-time password.
+It changes only steps that are missing, so running it again changes nothing. A step it lacks the access to change stays in the report as it was, and a failed request stops it with exit status 2, naming the request.
 
-#### Run `--apply`
+The script adds no Trusted Publisher itself: npm asks for a one-time password even to read them, and only in a terminal. For each published package without one, the report prints the line that adds it, `npm trust github <package> --file <release caller> --repo <owner/name> [--env release] --allow-publish --yes --force`, which the user runs in their terminal after `npm login`, where npm asks for the password:
 
-The token should reach neither the agent nor the shell history, and npm asks the user for its one-time password, so the user runs `npm login`, then this line, which waits for the token to be pasted, then Enter:
+- The workflow file is the release caller, not this repository's `release.yml`: npm checks the workflow the run started from. The Environment `release` is given in a public repo only, and `--allow-publish` allows `npm publish`, not only `npm stage publish`.
+- `--force` turns npm's refusal to run in a project whose `devEngines` names pnpm into a warning.
+- npm does not validate a Trusted Publisher when it is saved, so a mistake shows only as a failed publish. A new Trusted Publisher expires unless it publishes within 2 days, so add it when a Release is ready to merge.
+
+The token should reach neither the agent nor the shell history, so an agent runs `--apply` without one and asks the user to run this line, which waits for the token to be pasted, then Enter:
 
 ```sh
 read -rs TOKEN && printf %s "$TOKEN" | bash <(gh api 'repos/duyquangnvx/workflows/contents/scripts/setup-consumer.sh?ref=v1' -H 'Accept: application/vnd.github.raw') --apply
