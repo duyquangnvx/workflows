@@ -91,11 +91,7 @@ jobs:
           push-git-tags: false
           create-github-releases: false
 
-      - name: Push the tags, as the publish action does through the GitHub API
-        working-directory: ${{ env.FIXTURE }}
-        run: git push -q origin --tags
-
-      - uses: ./.github/actions/check-tags
+      - uses: ./.github/actions/push-tags
         with:
           working-directory: ${{ env.FIXTURE }}
 
@@ -125,4 +121,6 @@ jobs:
           expect "published packages" "$(jq -c . <<< "$PUBLISHED_PACKAGES")" '[{"name":"@fixture/branch-a","version":"1.0.1"}]'
           expect "dist-tags" "$(npm view @fixture/branch-a dist-tags --json | jq -cS .)" '{"latest":"2.0.0","release-1":"1.0.1"}'
           expect "tags at HEAD" "$(git tag --points-at HEAD | paste -sd ' ' -)" "@fixture/branch-a@1.0.1"
+          expect "commit of @fixture/branch-a@1.0.1 on origin" \
+            "$(git ls-remote origin 'refs/tags/@fixture/branch-a@1.0.1^{}' | cut -f1)" "$(git rev-parse HEAD)"
           exit "$status"

@@ -164,7 +164,35 @@ jobs:
               && format('pnpm exec changeset publish --tag {0}', needs.select-mode.outputs.dist-tag)
               || '' }}
 
-      - if: ${{ !cancelled() && steps.publish.outcome != 'skipped' }}
-        uses: ./.workflows/.github/actions/check-tags
+      - uses: ./.workflows/.github/actions/push-tags
+        with:
+          token: ${{ github.token }}
+
+  # A run whose publish pushed no tags finds nothing left to publish when rerun, so the rerun
+  # pushes them here.
+  tags:
+    needs: select-mode
+    if: needs.select-mode.outputs.mode == 'none'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .workflows
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      - uses: ./.workflows/.github/actions/setup
+        with:
+          build: "false"
+
+      - uses: ./.workflows/.github/actions/push-tags
         with:
           token: ${{ github.token }}

@@ -161,17 +161,7 @@ jobs:
           push-git-tags: false
           create-github-releases: false
 
-      - id: tags-unpushed
-        continue-on-error: true
-        uses: ./.github/actions/check-tags
-        with:
-          working-directory: ${{ env.FIXTURE }}
-
-      - name: Push the tags, as the publish action does through the GitHub API
-        working-directory: ${{ env.FIXTURE }}
-        run: git push -q origin --tags
-
-      - uses: ./.github/actions/check-tags
+      - uses: ./.github/actions/push-tags
         with:
           working-directory: ${{ env.FIXTURE }}
 
@@ -179,6 +169,39 @@ jobs:
         uses: changesets/action/select-mode@v2.1.2
         with:
           cwd: ${{ env.FIXTURE }}
+
+      - name: Lose a tag, standing in for a tag push that failed, and block tag pushes on origin
+        working-directory: ${{ env.FIXTURE }}
+        run: |
+          set -euo pipefail
+          git push -q origin --delete refs/tags/@fixture/release-b@0.3.0
+          git tag -l | xargs -r git tag -d > /dev/null
+          origin=$(git remote get-url origin)
+          printf '#!/bin/sh\necho "tag pushes are blocked"\nexit 1\n' > "$origin/hooks/pre-receive"
+          chmod +x "$origin/hooks/pre-receive"
+
+      - id: push-blocked
+        continue-on-error: true
+        uses: ./.github/actions/push-tags
+        with:
+          working-directory: ${{ env.FIXTURE }}
+
+      - name: Unblock tag pushes on origin and lose the local tags again, as a fresh checkout has none
+        working-directory: ${{ env.FIXTURE }}
+        run: |
+          set -euo pipefail
+          rm "$(git remote get-url origin)/hooks/pre-receive"
+          git tag -l | xargs -r git tag -d > /dev/null
+
+      - id: mode-rerun
+        uses: changesets/action/select-mode@v2.1.2
+        with:
+          cwd: ${{ env.FIXTURE }}
+
+      - name: Repair the tag, as the rerun's tags job does
+        uses: ./.github/actions/push-tags
+        with:
+          working-directory: ${{ env.FIXTURE }}
 
       - name: Pack again, as a forced rerun does, from a plan made now
         id: pack-rerun
@@ -194,20 +217,17 @@ jobs:
           push-git-tags: false
           create-github-releases: false
 
-      - uses: ./.github/actions/check-tags
-        with:
-          working-directory: ${{ env.FIXTURE }}
-
       - name: Assert modes, versions and tags
         working-directory: ${{ env.FIXTURE }}
         env:
           MODE_PENDING: ${{ steps.mode-pending.outputs.mode }}
           MODE_MERGED: ${{ steps.mode-merged.outputs.mode }}
           MODE_RELEASED: ${{ steps.mode-released.outputs.mode }}
+          MODE_RERUN: ${{ steps.mode-rerun.outputs.mode }}
           PUBLISHED: ${{ steps.publish.outputs.published }}
           PUBLISHED_PACKAGES: ${{ steps.publish.outputs.published-packages }}
           PUBLISHED_RERUN: ${{ steps.publish-rerun.outputs.published }}
-          TAGS_UNPUSHED: ${{ steps.tags-unpushed.outcome }}
+          PUSH_BLOCKED: ${{ steps.push-blocked.outcome }}
         run: |
           set -euo pipefail
           status=0
@@ -222,6 +242,7 @@ jobs:
           expect "mode with a Changeset pending" "$MODE_PENDING" version
           expect "mode after the Version PR" "$MODE_MERGED" publish
           expect "mode after the Release" "$MODE_RELEASED" none
+          expect "mode on a rerun with a tag missing" "$MODE_RERUN" none
           expect "published" "$PUBLISHED" true
           expect "published packages" \
             "$(jq -c 'sort_by(.name)' <<< "$PUBLISHED_PACKAGES")" \
@@ -230,12 +251,12 @@ jobs:
             "$(npm view @fixture/release-a versions --json | jq -c "[.] | flatten")" '["2.1.0"]'
           expect "@fixture/release-b versions on the registry" \
             "$(npm view @fixture/release-b versions --json | jq -c "[.] | flatten")" '["0.3.0"]'
-          expect "tags at HEAD" \
-            "$(git tag --points-at HEAD | sort | paste -sd ' ' -)" \
-            "@fixture/release-a@2.1.0 @fixture/release-b@0.3.0"
+          expect "commit of the repaired tag on origin" \
+            "$(git ls-remote origin 'refs/tags/@fixture/release-b@0.3.0^{}' | cut -f1)" \
+            "$(git rev-parse HEAD)"
           expect "tags on origin" \
             "$(git ls-remote --tags origin | sed -n 's#.*refs/tags/##p' | grep -v '\^{}$' | sort | paste -sd ' ' -)" \
             "@fixture/release-a@2.1.0 @fixture/release-b@0.3.0"
-          expect "check-tags before the tags were pushed" "$TAGS_UNPUSHED" failure
+          expect "push-tags while origin blocks tag pushes" "$PUSH_BLOCKED" failure
           expect "published by the forced rerun" "$PUBLISHED_RERUN" false
           exit "$status"
