@@ -43,6 +43,19 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check Changesets' baseBranch is the Trunk
+        env:
+          TRUNK: ${{ inputs.trunk }}
+        run: |
+          if ! base=$(jq -er '.baseBranch // "main"' .changeset/config.json); then
+            echo "::error title=release::cannot read .changeset/config.json: is Changesets set up?"
+            exit 1
+          fi
+          if [[ "$base" != "$TRUNK" ]]; then
+            echo "::error title=release::.changeset/config.json baseBranch is $base, but the Trunk input is $TRUNK"
+            exit 1
+          fi
+
       # A reusable workflow's `uses: ./` resolves in the caller's checkout, so fetch this
       # workflow's own commit to run its actions.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -64,6 +77,9 @@ jobs:
     needs: select-mode
     if: needs.select-mode.outputs.mode == 'version'
     runs-on: ubuntu-latest
+    concurrency:
+      group: release-version-${{ github.ref }}
+      cancel-in-progress: false
     permissions:
       contents: write
       pull-requests: write
@@ -126,14 +142,15 @@ jobs:
     runs-on: ubuntu-latest
     environment: ${{ inputs.environment }}
     concurrency:
-      group: release-publish-${{ github.repository }}-${{ github.ref }}
+      group: release-publish-${{ github.ref }}
       cancel-in-progress: false
     permissions:
       contents: write
       id-token: write
     steps:
-      # check-tags reads origin's tags, which a private repo serves only with credentials.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -147,9 +164,12 @@ jobs:
         with:
           build: "false"
 
-      - uses: changesets/action/publish@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
+      - id: publish
+        uses: changesets/action/publish@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
         with:
           pack-dir-artifact-id: ${{ needs.pack.outputs.pack-dir-artifact-id }}
 
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && steps.publish.outcome != 'skipped' }}
         uses: ./.workflows/.github/actions/check-tags
+        with:
+          token: ${{ github.token }}

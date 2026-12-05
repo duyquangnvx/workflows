@@ -7,14 +7,26 @@ inputs:
   working-directory:
     description: Directory inside the git repository whose HEAD and origin to check.
     default: .
+  token:
+    description: Token that reads an origin on https://github.com/, for a private repository.
+    default: ""
 
 runs:
   using: composite
   steps:
     - shell: bash
       working-directory: ${{ inputs.working-directory }}
+      env:
+        TOKEN: ${{ inputs.token }}
       run: |
         set -euo pipefail
+        if [[ -n "$TOKEN" ]]; then
+          basic=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::$basic"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic"
+        fi
         tags=$(git tag --points-at HEAD)
         if [[ -z "$tags" ]]; then
           echo "No tags at HEAD."
