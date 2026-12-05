@@ -22,9 +22,11 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        for _ in $(seq 30); do
+        readonly PING_ATTEMPTS=30
+        readonly PING_INTERVAL_SECONDS=1
+        for _ in $(seq "$PING_ATTEMPTS"); do
           curl -sf http://localhost:4873/-/ping > /dev/null && break
-          sleep 1
+          sleep "$PING_INTERVAL_SECONDS"
         done
         token=$(curl -sf -X PUT -H 'content-type: application/json' \
           -d '{"name":"ci","password":"ci-password"}' \
