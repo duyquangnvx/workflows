@@ -219,6 +219,25 @@ jobs:
         with:
           cwd: ${{ env.FIXTURE }}
 
+      - name: Pack again from the plan made before the Release, as a forced rerun does
+        id: pack-rerun
+        uses: changesets/action/pack@v2.1.2
+        with:
+          cwd: ${{ env.FIXTURE }}
+          publish-plan-artifact-id: ${{ steps.mode-merged.outputs.publish-plan-artifact-id }}
+
+      - id: publish-rerun
+        uses: changesets/action/publish@v2.1.2
+        with:
+          cwd: ${{ env.FIXTURE }}
+          pack-dir-artifact-id: ${{ steps.pack-rerun.outputs.pack-dir-artifact-id }}
+          push-git-tags: false
+          create-github-releases: false
+
+      - uses: ./.github/actions/check-tags
+        with:
+          working-directory: ${{ env.FIXTURE }}
+
       - name: Assert modes, versions and tags
         working-directory: ${{ env.FIXTURE }}
         env:
@@ -227,6 +246,7 @@ jobs:
           MODE_RELEASED: ${{ steps.mode-released.outputs.mode }}
           PUBLISHED: ${{ steps.publish.outputs.published }}
           PUBLISHED_PACKAGES: ${{ steps.publish.outputs.published-packages }}
+          PUBLISHED_RERUN: ${{ steps.publish-rerun.outputs.published }}
           TAGS_UNPUSHED: ${{ steps.tags-unpushed.outcome }}
         run: |
           set -euo pipefail
@@ -257,4 +277,5 @@ jobs:
             "$(git ls-remote --tags origin | sed -n 's#.*refs/tags/##p' | grep -v '\^{}$' | sort | paste -sd ' ' -)" \
             "@fixture/release-a@2.1.0 @fixture/release-b@0.3.0"
           expect "check-tags before the tags were pushed" "$TAGS_UNPUSHED" failure
+          expect "published by the forced rerun" "$PUBLISHED_RERUN" false
           exit "$status"
