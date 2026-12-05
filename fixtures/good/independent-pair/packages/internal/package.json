@@ -1,0 +1,7 @@
+{
+  "name": "@fixture/pair-internal",
+  "version": "0.0.0",
+  "description": "A private package whose main is missing: check-package must skip it.",
+  "private": true,
+  "main": "./lib/missing.js"
+}

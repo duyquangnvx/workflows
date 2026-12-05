@@ -1,0 +1,6 @@
+paths:
+  .github/workflows/check-package.yml:
+    ignore:
+      # actionlint 1.7.12 predates job.workflow_repository and job.workflow_sha (GitHub, 2026-04);
+      # drop this once lint.yml pins an actionlint that knows them.
+      - 'property "workflow_(repository|sha)" is not defined'

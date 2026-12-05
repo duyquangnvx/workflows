@@ -1,0 +1,13 @@
+{
+  "name": "@fixture/missing-file",
+  "version": "1.0.0",
+  "description": "Exports ./util, but files leaves lib/util.js out of the tarball.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./lib/index.js",
+    "./util": "./lib/util.js"
+  },
+  "files": ["lib/index.js"],
+  "packageManager": "pnpm@12.14.0"
+}

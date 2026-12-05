@@ -1,0 +1,34 @@
+name: check-package
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: Directory of the pnpm project, relative to the repository root.
+        type: string
+        default: .
+
+permissions:
+  contents: read
+
+jobs:
+  check-package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # A reusable workflow's `uses: ./` resolves in the caller's checkout, so fetch this
+      # workflow's own commit to run its action.
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .check-package
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      - uses: ./.check-package/.github/actions/check-package
+        with:
+          working-directory: ${{ inputs.working-directory }}

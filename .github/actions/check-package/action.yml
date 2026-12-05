@@ -1,0 +1,141 @@
+name: check-package
+description: >-
+  Installs a pnpm project, runs its build script, packs each publishable package and
+  checks the tarball with publint, and with attw when the tarball has type declarations.
+  Fails naming each package and the check it fails.
+
+inputs:
+  working-directory:
+    description: Directory of the pnpm project, relative to the repository root.
+    default: .
+
+outputs:
+  report:
+    description: Path of the Markdown report naming each package and each check's result.
+    value: ${{ steps.prepare.outputs.report }}
+
+runs:
+  using: composite
+  steps:
+    - id: prepare
+      shell: bash
+      run: |
+        dir="$RUNNER_TEMP/check-package"
+        rm -rf "$dir"
+        mkdir -p "$dir/packs"
+        {
+          echo "report=$dir/report.md"
+          echo "packs=$dir/packs"
+        } >> "$GITHUB_OUTPUT"
+
+    - uses: pnpm/action-setup@v6
+      with:
+        package_json_file: ${{ inputs.working-directory }}/package.json
+        cache: true
+        cache_dependency_path: ${{ inputs.working-directory }}/pnpm-lock.yaml
+
+    - uses: actions/setup-node@v7
+      with:
+        node-version: 24
+        package-manager-cache: false
+
+    - shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: pnpm install --frozen-lockfile
+
+    - shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: pnpm run --if-present build
+
+    - shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        REPORT: ${{ steps.prepare.outputs.report }}
+        PACKS: ${{ steps.prepare.outputs.packs }}
+        PUBLINT: publint@0.3.25
+        ATTW: "@arethetypeswrong/cli@0.18.5"
+        NO_COLOR: "1"
+        FORCE_COLOR: "0"
+      run: |
+        set -euo pipefail
+        failed=0
+
+        fail() {
+          local pkg=$1 label=$2 out=$3
+          failed=1
+          printf -- '- %s: **failed**\n\n~~~\n%s\n~~~\n\n' "$label" "$out" >> "$REPORT"
+          echo "::error title=check-package::$pkg fails $label; the job summary has the details"
+        }
+
+        check() {
+          local pkg=$1 label=$2 out
+          shift 2
+          if out=$("$@" 2>&1); then
+            echo "- $label: passed" >> "$REPORT"
+          else
+            fail "$pkg" "$label" "$out"
+          fi
+          printf '%s\n' "$out"
+        }
+
+        check_package() {
+          local dir=$1 pkg dest out tgzs tgz files manifest profile
+          pkg=$(jq -er 'select(.name != null) | "\(.name)@\(.version)"' "$dir/package.json" 2> /dev/null) || pkg=$dir
+          printf '## %s\n\n' "$pkg" >> "$REPORT"
+
+          dest=$(mktemp -d -p "$PACKS")
+          if ! out=$(cd "$dir" && pnpm pack --pack-destination "$dest" 2>&1); then
+            fail "$pkg" "pnpm pack" "$out"
+            return
+          fi
+          printf '%s\n' "$out"
+          tgzs=("$dest"/*.tgz)
+          if (( ${#tgzs[@]} != 1 )) || [[ ! -f "${tgzs[0]}" ]]; then
+            fail "$pkg" "pnpm pack" "pnpm pack left no single tarball in $dest"
+            return
+          fi
+          tgz=${tgzs[0]}
+
+          if ! files=$(tar -tzf "$tgz" 2>&1) || ! manifest=$(tar -xOzf "$tgz" package/package.json 2>&1); then
+            fail "$pkg" "reading the tarball" "${manifest:-$files}"
+            return
+          fi
+
+          check "$pkg" publint pnpm dlx "$PUBLINT" run "$tgz" --strict
+
+          if grep -qE '\.d\.[cm]?ts$' <<< "$files"; then
+            # ESM-only packages have no CommonJS entry for attw's node16-cjs check to resolve.
+            if jq -e '.type == "module" and ((.exports // {}) | [.. | objects | has("require")] | any | not)' <<< "$manifest" > /dev/null; then
+              profile=esm-only
+            else
+              profile=node16
+            fi
+            check "$pkg" "attw --profile $profile" pnpm dlx "$ATTW" "$tgz" --profile "$profile"
+          else
+            echo "- attw: skipped, the tarball has no type declarations" >> "$REPORT"
+          fi
+        }
+
+        if ! listing=$(pnpm -r ls --depth -1 --json); then
+          echo "::error title=check-package::pnpm -r ls failed in $PWD"
+          exit 1
+        fi
+        if ! paths=$(jq -r '.[] | select(.private != true) | .path' <<< "$listing"); then
+          echo "::error title=check-package::could not read the package list pnpm -r ls printed in $PWD"
+          exit 1
+        fi
+        if [[ -z "$paths" ]]; then
+          echo "::error title=check-package::no publishable package in $PWD: every workspace package is private"
+          exit 1
+        fi
+        mapfile -t dirs <<< "$paths"
+
+        for dir in "${dirs[@]}"; do
+          echo "::group::$dir"
+          check_package "$dir"
+          echo >> "$REPORT"
+          echo "::endgroup::"
+        done
+
+        cat "$REPORT" >> "$GITHUB_STEP_SUMMARY"
+        exit "$failed"
