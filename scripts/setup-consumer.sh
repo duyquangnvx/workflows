@@ -1,0 +1,377 @@
+#!/usr/bin/env bash
+# Reports which steps of a Consumer's setup are missing, run from inside the Consumer's checkout. Read-only.
+# See docs/setup.md.
+set -uo pipefail
+
+readonly WORKFLOWS_REPO="duyquangnvx/workflows"
+readonly SETUP_DOC="https://github.com/$WORKFLOWS_REPO/blob/v1/docs/setup.md"
+readonly DEFAULT_RELEASE_WORKFLOW="release.yml"
+readonly EXIT_MISSING=1
+readonly EXIT_ERROR=2
+readonly EXIT_UNKNOWN=3
+readonly NOT_FOUND=4
+readonly ENVIRONMENT="release"
+readonly SECRET="VERSION_PR_TOKEN"
+readonly DEFAULT_TRUNK="main"
+readonly RELEASE_BRANCHES=("release/*" "next")
+# npm refuses every command in a project whose devEngines names another package manager, such as pnpm;
+# --force makes that a warning and changes nothing else for npm view and npm trust list.
+readonly NPM_READ_FLAGS=(--json --force)
+
+# Evaluates the JavaScript expression in argv[1] over stdin's JSON, bound to d. Prints a string as it is,
+# an array one item per line, nothing for null or undefined, and any other value as JSON.
+readonly JSON_PROGRAM='
+const text = require("fs").readFileSync(0, "utf8");
+let d;
+try {
+  d = JSON.parse(text);
+} catch (error) {
+  console.error("expected JSON, got: " + text.slice(0, 300));
+  process.exit(1);
+}
+const value = new Function("d", "return (" + process.argv[1] + ")")(d);
+const show = (x) => (typeof x === "string" ? x : JSON.stringify(x));
+if (Array.isArray(value)) value.forEach((x) => console.log(show(x)));
+else if (value !== null && value !== undefined) console.log(show(value));
+'
+
+# Prints "ok" when one of the Trusted Publishers on stdin names repository argv[1], workflow file argv[2] and
+# Environment argv[3] (empty for none) and allows npm publish; otherwise "missing", a tab, and those found.
+# npm trust list --json prints one JSON object per Trusted Publisher, one after another, not an array:
+# https://github.com/npm/cli/blob/latest/lib/trust-cmd.js
+readonly TRUST_PROGRAM='
+const text = require("fs").readFileSync(0, "utf8");
+const [repository, file, environment] = process.argv.slice(1);
+const values = [];
+let depth = 0, start = 0, inString = false, escaped = false;
+for (let i = 0; i < text.length; i++) {
+  const ch = text[i];
+  if (inString) {
+    if (escaped) escaped = false;
+    else if (ch === "\\") escaped = true;
+    else if (ch === "\"") inString = false;
+  } else if (ch === "\"") inString = true;
+  else if (ch === "{" || ch === "[") {
+    if (depth++ === 0) start = i;
+  } else if (ch === "}" || ch === "]") {
+    if (--depth === 0) values.push(JSON.parse(text.slice(start, i + 1)));
+  } else if (depth === 0 && ch.trim() !== "") {
+    console.error("expected JSON objects from npm trust list, got: " + text.slice(0, 300));
+    process.exit(1);
+  }
+}
+const publishers = values.flat();
+const publishes = (p) => !Array.isArray(p.permissions) || p.permissions.includes("createPackage");
+const describe = (p) => p.type !== "github"
+  ? p.type + " " + p.id
+  : [p.repository, p.file, p.environment || "(no Environment)"].join(" ") + (publishes(p) ? "" : " (stage publish only)");
+const match = publishers.some((p) => p.type === "github" && p.repository === repository && p.file === file
+  && (p.environment || "") === environment && publishes(p));
+console.log(match ? "ok" : "missing\t" + publishers.map(describe).join("; "));
+'
+
+missing_count=0
+unknown_count=0
+release_workflow=$DEFAULT_RELEASE_WORKFLOW
+scratch=""
+repo=""
+visibility=""
+permission=""
+trunk=$DEFAULT_TRUNK
+body=""
+failure=""
+
+usage() {
+  cat << EOF
+Usage: setup-consumer.sh [--workflow <file>]
+
+Reports each step of this Consumer's setup as ok, missing or unknown, changing nothing.
+Run it from inside the Consumer's checkout; it reads origin, the GitHub repository and npm.
+
+  --workflow <file>  the caller workflow that calls release.yml, in .github/workflows/
+                     (default: $DEFAULT_RELEASE_WORKFLOW); its Trusted Publishers must name it
+
+Exit status: 0 when every step is ok, $EXIT_MISSING while a step is missing,
+$EXIT_UNKNOWN when none is missing but some could not be read, $EXIT_ERROR when it cannot run, such as on a usage error or without origin.
+EOF
+}
+
+die() {
+  echo "setup-consumer: $1" >&2
+  exit "$EXIT_ERROR"
+}
+
+report() {
+  local status=$1 text=$2
+  case $status in
+    missing) missing_count=$((missing_count + 1)) ;;
+    unknown) unknown_count=$((unknown_count + 1)) ;;
+  esac
+  printf '%-8s %s\n' "$status" "$text"
+}
+
+json() {
+  node -e "$JSON_PROGRAM" "$1"
+}
+
+# Sets body to the response of GET <path>. Returns NOT_FOUND on a 404, and 1 with failure set on any other error.
+api_get() {
+  body=$(gh api "$1" 2> "$scratch/stderr") && return 0
+  if [[ $(json 'd.status' <<< "$body" 2> /dev/null) == 404 ]]; then
+    return "$NOT_FOUND"
+  fi
+  failure="GET $1 failed: $(stderr_line)"
+  return 1
+}
+
+load_repo() {
+  local origin view
+  origin=$(git remote get-url origin 2> /dev/null) || die "expected a remote named origin, the Consumer's GitHub repository"
+  view=$(gh repo view "$origin" --json nameWithOwner,visibility,viewerPermission 2> "$scratch/stderr") \
+    || die "expected origin ($origin) to be a GitHub repository gh can read: $(stderr_line)"
+  repo=$(json 'd.nameWithOwner' <<< "$view")
+  visibility=$(json 'd.visibility' <<< "$view")
+  permission=$(json 'd.viewerPermission' <<< "$view")
+  [[ "$repo" =~ ^[^/]+/[^/]+$ && "$visibility" =~ ^(PUBLIC|PRIVATE|INTERNAL)$ ]] \
+    || die "expected gh repo view to give owner/name and a visibility, got: $view"
+}
+
+load_trunk() {
+  [[ -f .changeset/config.json ]] || return 0
+  trunk=$(json "typeof d.baseBranch === 'string' && d.baseBranch !== '' ? d.baseBranch : '$DEFAULT_TRUNK'" < .changeset/config.json) \
+    || die "expected .changeset/config.json to be JSON"
+}
+
+# Lists the workflow files under .github/workflows that call the given reusable workflow of this repo.
+callers_of() {
+  local workflow=$1 file
+  for file in .github/workflows/*.yml .github/workflows/*.yaml; do
+    [[ -f "$file" ]] || continue
+    if grep -qE "uses:[[:space:]]*[\"']?$WORKFLOWS_REPO/\.github/workflows/${workflow//./\\.}@" "$file"; then
+      echo "$file"
+    fi
+  done
+}
+
+check_check_package_caller() {
+  local callers
+  callers=$(callers_of check-package.yml)
+  if [[ -n "$callers" ]]; then
+    report ok "check-package caller: ${callers//$'\n'/, }"
+  else
+    report missing "check-package caller: no workflow in .github/workflows calls $WORKFLOWS_REPO/.github/workflows/check-package.yml; add it ($SETUP_DOC#2-check-packages-on-pull-requests)"
+  fi
+}
+
+check_release_caller() {
+  local file=".github/workflows/$release_workflow" callers
+  callers=$(callers_of release.yml)
+  if grep -qxF "$file" <<< "$callers"; then
+    report ok "release caller: $file"
+  elif [[ -n "$callers" ]]; then
+    report missing "release caller: $file does not call $WORKFLOWS_REPO/.github/workflows/release.yml, but ${callers//$'\n'/, } does; pass --workflow ${callers##*/} if that is the release caller"
+  else
+    report missing "release caller: $file does not call $WORKFLOWS_REPO/.github/workflows/release.yml; add it ($SETUP_DOC#5-release-on-push)"
+  fi
+}
+
+check_actions_approve_prs() {
+  local step="Actions may create and approve pull requests" value
+  if [[ "$permission" != ADMIN ]]; then
+    report unknown "$step: needs admin access to $repo to read"
+    return
+  fi
+  if ! api_get "repos/$repo/actions/permissions/workflow"; then
+    report unknown "$step: ${failure:-not readable}"
+    return
+  fi
+  value=$(json 'd.can_approve_pull_request_reviews' <<< "$body")
+  case $value in
+    true) report ok "$step" ;;
+    false) report missing "$step: allow it under Settings > Actions > General ($SETUP_DOC#outside-the-repo)" ;;
+    *) report unknown "$step: expected can_approve_pull_request_reviews to be true or false, got '$value'" ;;
+  esac
+}
+
+# join <separator> <item>...: prints the items with the separator between them.
+join() {
+  local separator=$1 result=$2
+  shift 2
+  local item
+  for item in "$@"; do
+    result+="$separator$item"
+  done
+  printf '%s' "$result"
+}
+
+check_environment() {
+  local step="Environment $ENVIRONMENT" branches=("$trunk" "${RELEASE_BRANCHES[@]}") problems=() absent=()
+  local reviewers policy names branch rc listed
+  if [[ "$visibility" != PUBLIC ]]; then
+    report ok "$step: not needed in a ${visibility,,} repo"
+    return
+  fi
+  listed=$(join ", " "${branches[@]}")
+  api_get "repos/$repo/environments/$ENVIRONMENT"
+  rc=$?
+  if (( rc == NOT_FOUND )); then
+    report missing "$step: does not exist; create it with you as required reviewer and deployment branches $listed ($SETUP_DOC#outside-the-repo)"
+    return
+  elif (( rc != 0 )); then
+    report unknown "$step: $failure"
+    return
+  fi
+  reviewers=$(json '(d.protection_rules || []).filter((r) => r.type === "required_reviewers" && (r.reviewers || []).length > 0).length' <<< "$body")
+  (( reviewers > 0 )) || problems+=("no required reviewer")
+  policy=$(json 'd.deployment_branch_policy == null ? "all" : d.deployment_branch_policy.custom_branch_policies ? "custom" : "protected"' <<< "$body")
+  case $policy in
+    all) problems+=("allows every branch, not only $listed") ;;
+    protected) problems+=("allows protected branches, not the branch policies $listed") ;;
+    custom)
+      if ! api_get "repos/$repo/environments/$ENVIRONMENT/deployment-branch-policies?per_page=100"; then
+        report unknown "$step: ${failure:-its deployment branch policies are not readable}"
+        return
+      fi
+      names=$(json '(d.branch_policies || []).filter((p) => (p.type || "branch") === "branch").map((p) => p.name)' <<< "$body")
+      for branch in "${branches[@]}"; do
+        grep -qxF -- "$branch" <<< "$names" || absent+=("$branch")
+      done
+      (( ${#absent[@]} == 0 )) || problems+=("no deployment branch policy for $(join ", " "${absent[@]}")")
+      ;;
+  esac
+  if (( ${#problems[@]} == 0 )); then
+    report ok "$step: required reviewer, deployment branches $listed"
+  else
+    report missing "$step: $(join "; " "${problems[@]}"); see $SETUP_DOC#outside-the-repo"
+  fi
+}
+
+check_version_pr_token() {
+  local step="secret $SECRET" rc
+  if [[ "$permission" != ADMIN ]]; then
+    report unknown "$step: needs admin access to $repo to read"
+    return
+  fi
+  api_get "repos/$repo/actions/secrets/$SECRET"
+  rc=$?
+  if (( rc == 0 )); then
+    report ok "$step"
+  elif (( rc == NOT_FOUND )); then
+    report missing "$step: make the token version-pr-token describes and save it as this repository secret ($SETUP_DOC#outside-the-repo)"
+  else
+    report unknown "$step: $failure"
+  fi
+}
+
+stderr_line() {
+  tr '\n' ' ' < "$scratch/stderr"
+}
+
+npm_error_code() {
+  json 'd.error && d.error.code' <<< "$1" 2> /dev/null
+}
+
+npm_error_summary() {
+  json 'd.error && d.error.summary' <<< "$1" 2> /dev/null || tr '\n' ' ' <<< "$1"
+}
+
+check_package_publisher() {
+  local name=$1 path=$2 out environment="" want verdict found
+  if ! out=$(npm view "$name" name "${NPM_READ_FLAGS[@]}" 2> /dev/null); then
+    if [[ $(npm_error_code "$out") == E404 ]]; then
+      report missing "$name: never published, so it cannot take a Trusted Publisher; publish its first version by hand from $path, then add one ($SETUP_DOC#outside-the-repo)"
+    else
+      report unknown "$name: npm view failed: $(npm_error_summary "$out")"
+    fi
+    return
+  fi
+  if [[ "$visibility" == PUBLIC ]]; then
+    environment=$ENVIRONMENT
+    want="$repo, $release_workflow, Environment $ENVIRONMENT"
+  else
+    want="$repo, $release_workflow, no Environment"
+  fi
+  if ! out=$(npm trust list "$name" "${NPM_READ_FLAGS[@]}" 2> /dev/null); then
+    case $(npm_error_code "$out") in
+      E401) report unknown "$name: Trusted Publisher unknown: needs npm login; run npm login, then this again" ;;
+      EOTP) report unknown "$name: Trusted Publisher unknown: needs an npm one-time password; run npm trust list $name yourself and look for $want" ;;
+      *) report unknown "$name: Trusted Publisher unknown: npm trust list failed: $(npm_error_summary "$out")" ;;
+    esac
+    return
+  fi
+  if ! verdict=$(node -e "$TRUST_PROGRAM" "$repo" "$release_workflow" "$environment" <<< "$out" 2> "$scratch/stderr"); then
+    report unknown "$name: Trusted Publisher unknown: $(stderr_line)"
+    return
+  fi
+  if [[ "$verdict" == ok ]]; then
+    report ok "$name: Trusted Publisher $want"
+  else
+    found=${verdict#missing$'\t'}
+    report missing "$name: no Trusted Publisher for $want${found:+ (found: $found)}; add it on npmjs.com ($SETUP_DOC#outside-the-repo)"
+  fi
+}
+
+check_publishable_packages() {
+  local listing packages name path
+  if ! listing=$(pnpm -r ls --depth -1 --json 2> "$scratch/stderr"); then
+    report unknown "Publishable packages: pnpm -r ls failed: $(stderr_line)"
+    return
+  fi
+  if ! packages=$(json 'd.filter((p) => !p.private).map((p) => p.name + "\t" + (require("path").relative(process.cwd(), p.path).split(require("path").sep).join("/") || "the repository root"))' <<< "$listing" 2> "$scratch/stderr"); then
+    report unknown "Publishable packages: pnpm -r ls: $(stderr_line)"
+    return
+  fi
+  if [[ -z "$packages" ]]; then
+    report ok "Publishable packages: none"
+    return
+  fi
+  while IFS=$'\t' read -r name path; do
+    check_package_publisher "$name" "$path"
+  done <<< "$packages"
+}
+
+parse_args() {
+  while (( $# > 0 )); do
+    case $1 in
+      --workflow)
+        (( $# >= 2 )) || die "--workflow expects a file name, such as $DEFAULT_RELEASE_WORKFLOW"
+        [[ "$2" =~ ^[A-Za-z0-9._-]+\.ya?ml$ ]] \
+          || die "--workflow expects a file name in .github/workflows ending in .yml or .yaml, such as $DEFAULT_RELEASE_WORKFLOW; got '$2'"
+        release_workflow=$2
+        shift 2
+        ;;
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      *) die "unknown argument '$1'; run with --help for usage" ;;
+    esac
+  done
+}
+
+main() {
+  parse_args "$@"
+  local top
+  top=$(git rev-parse --show-toplevel 2> /dev/null) || die "expected to run inside a git checkout of the Consumer"
+  cd "$top" || die "cannot enter the checkout at $top"
+  scratch=$(mktemp -d)
+  trap 'rm -rf "$scratch"' EXIT
+  load_repo
+  load_trunk
+  echo "Consumer $repo (${visibility,,}), Trunk $trunk, release caller $release_workflow"
+
+  check_check_package_caller
+  check_release_caller
+  check_actions_approve_prs
+  check_environment
+  check_version_pr_token
+  check_publishable_packages
+
+  if (( missing_count > 0 )); then
+    exit "$EXIT_MISSING"
+  elif (( unknown_count > 0 )); then
+    exit "$EXIT_UNKNOWN"
+  fi
+}
+
+main "$@"
