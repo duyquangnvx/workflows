@@ -48,7 +48,7 @@ On Node 24, it:
 4. Runs `publint --strict` on each tarball.
 5. Runs `attw` on each tarball that holds type declarations: with profile `esm-only` for a package whose `type` is `module` and whose `exports` have no `require` condition, and `node16` otherwise. `node10` resolution is never checked.
 
-It fails when no package is publishable, and when any check fails on any package. The job summary names each package and each check's result, with the tool's message for a failure.
+It fails when no package is publishable, and when packing or any check fails on any package. The job summary names each package and each check's result, with the tool's message for a failure.
 
 ## Consumer setup
 
@@ -64,4 +64,4 @@ The [`self-test`](.github/workflows/self-test.yml) workflow runs on every pull r
 - `fixtures/good/` must pass, called through the reusable workflow as a consumer calls it.
 - Every fixture also runs through the [action](.github/actions/check-package/action.yml) that holds the workflow's steps, with the expected outcome and the report lines it must contain. A fixture in `fixtures/broken/` must fail with its fault named. A reusable workflow's failure fails its caller's run, so the expected failures run through the action, where `continue-on-error` can catch them.
 
-Lint workflows with [`actionlint`](https://github.com/rhysd/actionlint) before pushing.
+The [`lint`](.github/workflows/lint.yml) workflow runs [`actionlint`](https://github.com/rhysd/actionlint) on every pull request; run it locally before pushing.
