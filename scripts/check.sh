@@ -65,6 +65,7 @@ run_check actionlint actionlint
 run_check shellcheck shellcheck
 run_check composite-runs composite_runs
 run_check zizmor zizmor
+run_check setup-consumer bash scripts/setup-consumer.test.sh
 
 if (( ${#failed[@]} == 0 )); then
   echo "RESULT: PASS"

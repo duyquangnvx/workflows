@@ -32,6 +32,10 @@ _Avoid_: patch release, backport, older line
 A Release whose version has a prerelease part, such as `2.0.0-beta.1`, for early adopters to try before it is `latest`, which never moves `latest`.
 _Avoid_: beta (the dist-tag it lands on), canary, preview
 
+**Consumer**:
+A repo that releases its packages through these workflows, by calling them from its own workflow files.
+_Avoid_: caller repo, downstream repo
+
 **Publishable package**:
 A package in a repo's workspace that is not marked `private`, and so is checked and released.
 _Avoid_: public package (that is about access, not publishing)
