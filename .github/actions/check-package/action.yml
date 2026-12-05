@@ -2,9 +2,7 @@ name: check-package
 description: >-
   Installs a pnpm project, runs its build script, packs each publishable package and
   checks the tarball with publint, and with attw when the tarball has type declarations.
-  Fails naming each package and the check it fails. The reusable workflow
-  .github/workflows/check-package.yml is the public interface; this action holds its steps
-  so the self-test can run them on fixtures that must fail.
+  Fails naming each package and the check it fails.
 
 inputs:
   working-directory:
@@ -25,7 +23,10 @@ runs:
         dir="$RUNNER_TEMP/check-package"
         rm -rf "$dir"
         mkdir -p "$dir/packs"
-        echo "report=$dir/report.md" >> "$GITHUB_OUTPUT"
+        {
+          echo "report=$dir/report.md"
+          echo "packs=$dir/packs"
+        } >> "$GITHUB_OUTPUT"
 
     - uses: pnpm/action-setup@v6
       with:
@@ -50,7 +51,7 @@ runs:
       working-directory: ${{ inputs.working-directory }}
       env:
         REPORT: ${{ steps.prepare.outputs.report }}
-        PACKS: ${{ runner.temp }}/check-package/packs
+        PACKS: ${{ steps.prepare.outputs.packs }}
         PUBLINT: publint@0.3.25
         ATTW: "@arethetypeswrong/cli@0.18.5"
         NO_COLOR: "1"
