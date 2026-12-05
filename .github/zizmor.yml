@@ -1,0 +1,9 @@
+rules:
+  # actionlint rejects `uses: $/...`; revisit when actionlint supports it.
+  self-repository:
+    disable: true
+  # These self-tests publish to a Verdaccio service container, which has no Trusted Publishing.
+  use-trusted-publishing:
+    ignore:
+      - self-test-line.yml
+      - self-test-prerelease.yml
