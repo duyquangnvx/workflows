@@ -1,0 +1,177 @@
+name: self-test-beta
+
+# A workflow of its own: changesets/action/select-mode uploads its plan under a fixed
+# artifact name, which only one job per workflow run can use.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: self-test-beta-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  release:
+    name: release (beta)
+    runs-on: ubuntu-latest
+    services:
+      verdaccio:
+        image: verdaccio/verdaccio:6.11.4@sha256:12aa308710fae79576f9901bdcf5caf06dcb2abee52f6d6a25c2ee98fff32614
+        ports:
+          - 4873:4873
+    env:
+      FIXTURE: .release-test/beta
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/release-fixture
+        with:
+          fixture: fixtures/release/branches
+          path: ${{ env.FIXTURE }}
+          packages: "@fixture/branch-a"
+
+      - name: Release 1.0.0 from the Trunk and branch next from it
+        working-directory: ${{ env.FIXTURE }}
+        run: |
+          set -euo pipefail
+          pnpm exec changeset publish
+          git checkout -q -b next
+          git push -q origin main next --tags
+
+      - id: next-outside-pre-mode
+        continue-on-error: true
+        uses: ./.github/actions/release-branch
+        with:
+          trunk: main
+          branch: next
+          working-directory: ${{ env.FIXTURE }}
+
+      - name: Enter pre mode on next and add a Changeset
+        working-directory: ${{ env.FIXTURE }}
+        run: |
+          set -euo pipefail
+          pnpm changeset pre enter beta
+          printf -- '---\n"@fixture/branch-a": minor\n---\n\nAdd a question.\n' > .changeset/add-question.md
+          git add -A
+          git commit -q -m "feat: a question"
+          git push -q origin next
+
+      - id: branch
+        uses: ./.github/actions/release-branch
+        with:
+          trunk: main
+          branch: next
+          working-directory: ${{ env.FIXTURE }}
+
+      - id: trunk-in-pre-mode
+        continue-on-error: true
+        uses: ./.github/actions/release-branch
+        with:
+          trunk: main
+          branch: main
+          working-directory: ${{ env.FIXTURE }}
+
+      - id: line-in-pre-mode
+        continue-on-error: true
+        uses: ./.github/actions/release-branch
+        with:
+          trunk: main
+          branch: release/1
+          working-directory: ${{ env.FIXTURE }}
+
+      - id: mode-pending
+        uses: changesets/action/select-mode@v2.1.2
+        with:
+          cwd: ${{ env.FIXTURE }}
+
+      - name: Apply the Changesets, standing in for merging the Version PR into next
+        working-directory: ${{ env.FIXTURE }}
+        run: |
+          set -euo pipefail
+          pnpm changeset version
+          git add -A
+          git commit -q -m "chore: version packages"
+          git push -q origin next
+
+      - id: mode-merged
+        uses: changesets/action/select-mode@v2.1.2
+        with:
+          cwd: ${{ env.FIXTURE }}
+
+      - id: pack
+        uses: changesets/action/pack@v2.1.2
+        with:
+          cwd: ${{ env.FIXTURE }}
+          publish-plan-artifact-id: ${{ steps.mode-merged.outputs.publish-plan-artifact-id }}
+
+      - id: publish
+        uses: changesets/action/publish@v2.1.2
+        with:
+          cwd: ${{ env.FIXTURE }}
+          pack-dir-artifact-id: ${{ steps.pack.outputs.pack-dir-artifact-id }}
+          push-git-tags: false
+          create-github-releases: false
+
+      - name: Push the tags, as the publish action does through the GitHub API
+        working-directory: ${{ env.FIXTURE }}
+        run: git push -q origin --tags
+
+      - uses: ./.github/actions/check-tags
+        with:
+          working-directory: ${{ env.FIXTURE }}
+
+      - name: Leave pre mode on a branch from next, as the PR that merges it into the Trunk does
+        working-directory: ${{ env.FIXTURE }}
+        run: |
+          set -euo pipefail
+          git checkout -q -b leave-beta
+          pnpm changeset pre exit
+          git commit -q -am "chore: leave pre mode"
+
+      - id: trunk-leaving-pre-mode
+        uses: ./.github/actions/release-branch
+        with:
+          trunk: main
+          branch: main
+          working-directory: ${{ env.FIXTURE }}
+
+      - name: Assert the Prerelease and the pre mode checks
+        working-directory: ${{ env.FIXTURE }}
+        env:
+          NEXT_OUTSIDE_PRE_MODE: ${{ steps.next-outside-pre-mode.outcome }}
+          KIND: ${{ steps.branch.outputs.kind }}
+          TRUNK_IN_PRE_MODE: ${{ steps.trunk-in-pre-mode.outcome }}
+          LINE_IN_PRE_MODE: ${{ steps.line-in-pre-mode.outcome }}
+          TRUNK_LEAVING_PRE_MODE: ${{ steps.trunk-leaving-pre-mode.outputs.kind }}
+          MODE_PENDING: ${{ steps.mode-pending.outputs.mode }}
+          MODE_MERGED: ${{ steps.mode-merged.outputs.mode }}
+          PUBLISHED_PACKAGES: ${{ steps.publish.outputs.published-packages }}
+        run: |
+          set -euo pipefail
+          status=0
+          expect() {
+            if [[ "$2" == "$3" ]]; then
+              echo "$1: $2"
+            else
+              echo "::error::$1 is '$2', expected '$3'"
+              status=1
+            fi
+          }
+          expect "release-branch on next outside pre mode" "$NEXT_OUTSIDE_PRE_MODE" failure
+          expect "branch kind of next in pre mode" "$KIND" next
+          expect "release-branch on the Trunk in pre mode" "$TRUNK_IN_PRE_MODE" failure
+          expect "release-branch on release/1 in pre mode" "$LINE_IN_PRE_MODE" failure
+          expect "branch kind of the Trunk leaving pre mode" "$TRUNK_LEAVING_PRE_MODE" trunk
+          expect "mode with a Changeset pending" "$MODE_PENDING" version
+          expect "mode after the Version PR" "$MODE_MERGED" publish
+          expect "published packages" "$(jq -c . <<< "$PUBLISHED_PACKAGES")" '[{"name":"@fixture/branch-a","version":"1.1.0-beta.0"}]'
+          expect "dist-tags" "$(npm view @fixture/branch-a dist-tags --json | jq -cS .)" '{"beta":"1.1.0-beta.0","latest":"1.0.0"}'
+          git checkout -q next
+          expect "tags at next" "$(git tag --points-at HEAD | paste -sd ' ' -)" "@fixture/branch-a@1.1.0-beta.0"
+          exit "$status"

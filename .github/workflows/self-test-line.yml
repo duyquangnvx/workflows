@@ -1,0 +1,128 @@
+name: self-test-line
+
+# A workflow of its own: changesets/action/select-mode uploads its plan under a fixed
+# artifact name, which only one job per workflow run can use.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: self-test-line-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  release:
+    name: release (line)
+    runs-on: ubuntu-latest
+    services:
+      verdaccio:
+        image: verdaccio/verdaccio:6.11.4@sha256:12aa308710fae79576f9901bdcf5caf06dcb2abee52f6d6a25c2ee98fff32614
+        ports:
+          - 4873:4873
+    env:
+      FIXTURE: .release-test/line
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/release-fixture
+        with:
+          fixture: fixtures/release/branches
+          path: ${{ env.FIXTURE }}
+          packages: "@fixture/branch-a"
+
+      - name: Release 1.0.0, then 2.0.0, from the Trunk, and cut release/1 at 1.0.0
+        working-directory: ${{ env.FIXTURE }}
+        run: |
+          set -euo pipefail
+          pnpm exec changeset publish
+          git branch release/1
+          (cd packages/a && npm pkg set version=2.0.0)
+          git commit -q -am "chore: version packages"
+          pnpm exec changeset publish
+          git push -q origin main release/1 --tags
+
+      - name: Add a Changeset to release/1
+        working-directory: ${{ env.FIXTURE }}
+        run: |
+          set -euo pipefail
+          git checkout -q release/1
+          printf -- '---\n"@fixture/branch-a": patch\n---\n\nFix the answer.\n' > .changeset/fix-answer.md
+          git add -A
+          git commit -q -m "fix: the answer"
+          git push -q origin release/1
+
+      - id: branch
+        uses: ./.github/actions/release-branch
+        with:
+          trunk: main
+          branch: release/1
+          working-directory: ${{ env.FIXTURE }}
+
+      - id: mode-pending
+        uses: changesets/action/select-mode@v2.1.2
+        with:
+          cwd: ${{ env.FIXTURE }}
+
+      - name: Apply the Changesets, standing in for merging the Version PR into release/1
+        working-directory: ${{ env.FIXTURE }}
+        run: |
+          set -euo pipefail
+          pnpm changeset version
+          git add -A
+          git commit -q -m "chore: version packages"
+          git push -q origin release/1
+
+      - id: mode-merged
+        uses: changesets/action/select-mode@v2.1.2
+        with:
+          cwd: ${{ env.FIXTURE }}
+
+      - id: publish
+        uses: changesets/action/publish@v2.1.2
+        with:
+          cwd: ${{ env.FIXTURE }}
+          script: pnpm exec changeset publish --tag ${{ steps.branch.outputs.dist-tag }}
+          push-git-tags: false
+          create-github-releases: false
+
+      - name: Push the tags, as the publish action does through the GitHub API
+        working-directory: ${{ env.FIXTURE }}
+        run: git push -q origin --tags
+
+      - uses: ./.github/actions/check-tags
+        with:
+          working-directory: ${{ env.FIXTURE }}
+
+      - name: Assert the Maintenance release
+        working-directory: ${{ env.FIXTURE }}
+        env:
+          KIND: ${{ steps.branch.outputs.kind }}
+          DIST_TAG: ${{ steps.branch.outputs.dist-tag }}
+          MODE_PENDING: ${{ steps.mode-pending.outputs.mode }}
+          MODE_MERGED: ${{ steps.mode-merged.outputs.mode }}
+          PUBLISHED_PACKAGES: ${{ steps.publish.outputs.published-packages }}
+        run: |
+          set -euo pipefail
+          status=0
+          expect() {
+            if [[ "$2" == "$3" ]]; then
+              echo "$1: $2"
+            else
+              echo "::error::$1 is '$2', expected '$3'"
+              status=1
+            fi
+          }
+          expect "branch kind" "$KIND" line
+          expect "dist-tag" "$DIST_TAG" release-1
+          expect "mode with a Changeset pending" "$MODE_PENDING" version
+          expect "mode after the Version PR" "$MODE_MERGED" publish
+          expect "published packages" "$(jq -c . <<< "$PUBLISHED_PACKAGES")" '[{"name":"@fixture/branch-a","version":"1.0.1"}]'
+          expect "dist-tags" "$(npm view @fixture/branch-a dist-tags --json | jq -cS .)" '{"latest":"2.0.0","release-1":"1.0.1"}'
+          expect "tags at HEAD" "$(git tag --points-at HEAD | paste -sd ' ' -)" "@fixture/branch-a@1.0.1"
+          exit "$status"

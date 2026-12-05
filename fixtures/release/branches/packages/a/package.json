@@ -1,0 +1,9 @@
+{
+  "name": "@fixture/branch-a",
+  "version": "1.0.0",
+  "description": "Released from the Trunk, a Line's release branch and next.",
+  "license": "MIT",
+  "type": "module",
+  "exports": "./lib/index.js",
+  "files": ["lib"]
+}
