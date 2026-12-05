@@ -65,7 +65,7 @@ jobs:
             outcome: failure
             expect: |
               @fixture/no-repository@1.0.0: - repository.url: **failed**
-              @fixture/no-repository@1.0.0: npm provenance requires it
+              @fixture/no-repository@1.0.0: npm provenance requires repository.url to name the repository
               @fixture/no-repository@1.0.0: - publint: passed
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
