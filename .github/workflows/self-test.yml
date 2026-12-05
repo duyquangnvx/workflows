@@ -219,12 +219,11 @@ jobs:
         with:
           cwd: ${{ env.FIXTURE }}
 
-      - name: Pack again from the plan made before the Release, as a forced rerun does
+      - name: Pack again, as a forced rerun does, from a plan made now
         id: pack-rerun
         uses: changesets/action/pack@v2.1.2
         with:
           cwd: ${{ env.FIXTURE }}
-          publish-plan-artifact-id: ${{ steps.mode-merged.outputs.publish-plan-artifact-id }}
 
       - id: publish-rerun
         uses: changesets/action/publish@v2.1.2
