@@ -1,7 +1,7 @@
 name: check-package
 description: >-
-  Packs each publishable package of a set-up pnpm project and checks the tarball with
-  publint, and with attw when the tarball has type declarations. Fails naming each package
+  Packs each publishable package of a set-up pnpm project and checks the tarball: its
+  package.json has a repository.url, publint passes, and attw passes when it has type declarations. Fails naming each package
   and the check it fails.
 
 inputs:
@@ -80,6 +80,12 @@ runs:
           if ! files=$(tar -tzf "$tgz" 2>&1) || ! manifest=$(tar -xOzf "$tgz" package/package.json 2>&1); then
             fail "$pkg" "reading the tarball" "${manifest:-$files}"
             return
+          fi
+
+          if jq -e '.repository.url | type == "string" and . != ""' <<< "$manifest" > /dev/null 2>&1; then
+            echo "- repository.url: passed" >> "$REPORT"
+          else
+            fail "$pkg" repository.url "the packed package.json has no repository.url: npm provenance requires it to name the repository the package is published from, so set \"repository\": {\"type\": \"git\", \"url\": \"https://github.com/<owner>/<repo>\"}"
           fi
 
           check "$pkg" publint pnpm dlx "$PUBLINT" run "$tgz" --strict
