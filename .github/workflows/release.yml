@@ -1,0 +1,155 @@
+name: release
+
+on:
+  workflow_call:
+    inputs:
+      trunk:
+        description: The branch the newest Line releases from.
+        type: string
+        default: main
+      environment:
+        description: GitHub Environment the publish job runs in, such as `release`. Empty for none.
+        type: string
+        default: ""
+    secrets:
+      version-pr-token:
+        description: >-
+          Token that opens the Version PR, so the PR's own checks run. A PR opened with the
+          default GITHUB_TOKEN triggers no workflows.
+        required: false
+
+permissions: {}
+
+jobs:
+  select-mode:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      mode: ${{ steps.select-mode.outputs.mode }}
+      publish-plan-artifact-id: ${{ steps.select-mode.outputs.publish-plan-artifact-id }}
+    steps:
+      - name: Check the branch is the Trunk
+        env:
+          TRUNK: ${{ inputs.trunk }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          if [[ "$BRANCH" != "$TRUNK" ]]; then
+            echo "::error title=release::release runs on the Trunk $TRUNK, not on $BRANCH"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # A reusable workflow's `uses: ./` resolves in the caller's checkout, so fetch this
+      # workflow's own commit to run its actions.
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .workflows
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      - uses: ./.workflows/.github/actions/setup
+        with:
+          build: "false"
+
+      - id: select-mode
+        uses: changesets/action/select-mode@v2.1.2
+
+  version:
+    needs: select-mode
+    if: needs.select-mode.outputs.mode == 'version'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .workflows
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      # changesets/action/version commits every untracked file it finds.
+      - run: echo "/.workflows/" >> .git/info/exclude
+
+      - uses: ./.workflows/.github/actions/setup
+        with:
+          build: "false"
+
+      - uses: changesets/action/version@v2.1.2
+        with:
+          github-token: ${{ secrets.version-pr-token || github.token }}
+          commit-message: "chore: version packages"
+          pr-title: "chore: version packages"
+
+  pack:
+    needs: select-mode
+    if: needs.select-mode.outputs.mode == 'publish'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      pack-dir-artifact-id: ${{ steps.pack.outputs.pack-dir-artifact-id }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .workflows
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      - uses: ./.workflows/.github/actions/setup
+
+      - id: pack
+        uses: changesets/action/pack@v2.1.2
+        with:
+          publish-plan-artifact-id: ${{ needs.select-mode.outputs.publish-plan-artifact-id }}
+
+  publish:
+    needs: pack
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: release-publish-${{ github.repository }}-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      # check-tags reads origin's tags, which a private repo serves only with credentials.
+      - uses: actions/checkout@v7
+
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .workflows
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      - uses: ./.workflows/.github/actions/setup
+        with:
+          build: "false"
+
+      - uses: changesets/action/publish@v2.1.2
+        with:
+          pack-dir-artifact-id: ${{ needs.pack.outputs.pack-dir-artifact-id }}
+
+      - if: ${{ !cancelled() }}
+        uses: ./.workflows/.github/actions/check-tags
