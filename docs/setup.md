@@ -1,6 +1,6 @@
 # Set up a Consumer
 
-How a repo becomes a Consumer of these workflows. The Consumer's agent does the [steps in the repo](#in-the-repo) itself, in order, each ending on a "done when" it can check. The [steps outside the repo](#outside-the-repo) change settings on GitHub and npmjs.com; they are the user's, by hand, for now.
+How a repo becomes a Consumer of these workflows. The Consumer's agent does the [steps in the repo](#in-the-repo) itself, in order, each ending on a "done when" it can check. The [steps outside the repo](#outside-the-repo) change settings on GitHub and npmjs.com; they are the user's, by hand, for now. The [setup check](#check-the-setup) reports which steps are still missing.
 
 ## In the repo
 
@@ -84,7 +84,7 @@ Done when: `AGENTS.md` has no release instructions beyond those lines, and they 
 
 ## Outside the repo
 
-The user does these by hand for now. Each needs the caller workflows above in place.
+The user does these by hand for now; the [setup check](#check-the-setup) reports each of them. Each needs the caller workflows above in place.
 
 1. In the repository's settings, under Actions > General, allow GitHub Actions to create and approve pull requests.
 2. In a public repo, create the GitHub Environment `release` with yourself as required reviewer, and allow the Trunk, `release/*` and `next` as its deployment branches. GitHub rejects a publish job from a branch the Environment does not allow, so a Line or a Prerelease would fail to publish. GitHub Free gives a private repo no Environments, so there the Version PR merge is the only gate.
@@ -95,3 +95,19 @@ The user does these by hand for now. Each needs the caller workflows above in pl
    - Allow `npm publish`, not only `npm stage publish`.
    - npm does not validate a Trusted Publisher when it is saved, so a mistake shows only as a failed publish. A new Trusted Publisher expires unless it publishes within 2 days, so add it when a Release is ready to merge.
 5. A package npm does not have yet can't take a Trusted Publisher: publish its first version by hand, then add its Trusted Publisher.
+
+## Check the setup
+
+[`scripts/setup-consumer.sh`](../scripts/setup-consumer.sh), run from inside the Consumer's checkout, reports each step as `ok`, `missing` or `unknown`, with what to do, and changes nothing on GitHub or npm. Fetch and run it at `v1`:
+
+```sh
+bash <(gh api 'repos/duyquangnvx/workflows/contents/scripts/setup-consumer.sh?ref=v1' -H 'Accept: application/vnd.github.raw')
+```
+
+It needs `gh` logged in, `git`, `node`, `pnpm` and `npm`, and reads:
+
+- the caller workflows of [step 2](#2-check-packages-on-pull-requests) and [step 5](#5-release-on-push), in `.github/workflows/`; pass `--workflow <file>` when the release caller is not `release.yml`, the name its Trusted Publishers must give;
+- the repository, from `origin`: whether Actions may create and approve pull requests, the Environment `release` with a required reviewer and the Trunk (the `baseBranch` of `.changeset/config.json`), `release/*` and `next` as deployment branches in a public repo, and the secret `VERSION_PR_TOKEN`, by name only. These need admin access to the repository;
+- each Publishable package, from `pnpm -r ls`: whether its registry has it, and if so whether a Trusted Publisher names this repository, the release caller and, in a public repo, the Environment `release`. npm shows Trusted Publishers only to a logged-in maintainer, so without `npm login` that step is `unknown`.
+
+It exits 0 when every step is `ok`, 1 while one is `missing`, 3 when none is missing but one is `unknown`, and 2 when it cannot run, such as on a usage error or when `gh` cannot read `origin`, so a Consumer can list it under its `## Verify`.
