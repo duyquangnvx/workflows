@@ -29,6 +29,8 @@ Only `pack` runs the project's scripts. Every other job installs and publishes w
 
 A run with nothing to release runs only `repair-tags` after `select-mode`, without asking the Environment's reviewer. After a failed publish or tag push, use **Re-run all jobs**: it plans again and publishes only what the registry still lacks. **Re-run failed jobs** reuses the old plan, whose already-published versions fail on any registry but npmjs.org, because Changesets recognises only npmjs.org's wording for them.
 
+`publish` failing with `No artifacts found for ID` right after `pack` uploaded it is transient: GitHub can list a new artifact up to about a second late, and Changesets does not retry ([actions/download-artifact#505](https://github.com/actions/download-artifact/issues/505)). Use **Re-run all jobs**.
+
 ## Cut a Maintenance release
 
 When the Trunk has moved to a newer Line and an older one needs a fix, release it from that Line's branch. A Line is `major` from 1.0 and `major.minor` below it, so the branch for 1.x is `release/1` and for 0.38.x `release/0.38`.
