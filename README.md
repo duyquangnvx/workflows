@@ -156,4 +156,4 @@ The [`self-test`](.github/workflows/self-test.yml) workflow runs on every pull r
 
 The self-test runs the actions and sub-actions, not `release.yml` itself: its job conditions, permissions, Environment and the `version` sub-action are checked only by `actionlint` and a consumer's first Release.
 
-The [`lint`](.github/workflows/lint.yml) workflow runs [`actionlint`](https://github.com/rhysd/actionlint) on every pull request; run it locally before pushing.
+`bash scripts/check.sh`, which needs Docker, runs [`actionlint`](https://github.com/rhysd/actionlint) on the workflows, [`shellcheck`](https://www.shellcheck.net) on every `.sh`, and [`zizmor`](https://docs.zizmor.sh) on the workflows and actions, and fails when a composite action has a multi-line `run:`, which neither linter reads: its script belongs in a `.sh` beside `action.yml`. The [`lint`](.github/workflows/lint.yml) workflow runs it on every pull request; run it locally before pushing.
