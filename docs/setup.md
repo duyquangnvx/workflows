@@ -84,11 +84,11 @@ Done when: `AGENTS.md` has no release instructions beyond those lines, and they 
 
 ## Outside the repo
 
-The [setup check](#check-the-setup) reports each of these. Each needs the caller workflows above in place.
+Each needs the caller workflows above in place.
 
-1. On GitHub: let Actions create and approve pull requests, give a public repo the Environment `release`, and save the secret `VERSION_PR_TOKEN`. The setup script makes these with [`--apply`](#apply-the-missing-settings).
-2. On npmjs.com: give each Publishable package a Trusted Publisher naming the Consumer, its release caller and, in a public repo, the Environment `release`. The user runs the `npm trust github` line the setup script prints for it.
-3. A package npm does not have yet can't take a Trusted Publisher: the user publishes its first version by hand. The setup script stops at such a package and prints the commands for it.
+1. On GitHub: let Actions create and approve pull requests, give a public repo the Environment `release`, and save the secret `VERSION_PR_TOKEN`, which [`--apply`](#apply-the-missing-settings) does.
+2. On npmjs.com: give each Publishable package a Trusted Publisher naming the Consumer, its release caller and, in a public repo, the Environment `release`: the user runs the [line the report prints](#add-the-trusted-publishers).
+3. A package npm does not have yet can't take a Trusted Publisher: the user publishes its first version by hand, with the commands [`--apply`](#apply-the-missing-settings) prints.
 
 ## Check the setup
 
@@ -104,7 +104,7 @@ It needs `gh` logged in, `git`, `node`, `pnpm`, `npm` and `curl`, and reads:
 - the repository, from `origin`: whether Actions may create and approve pull requests, the Environment `release` with a required reviewer and the Trunk (the `baseBranch` of `.changeset/config.json`), `release/*` and `next` as deployment branches in a public repo, and the secret `VERSION_PR_TOKEN`, by name only. These need admin access to the repository;
 - each Publishable package, from `pnpm -r ls`: its registry, from its `publishConfig.registry` or else npm's configuration for its scope; whether that registry has it; and if so whether its latest version was published by Trusted Publishing from GitHub Actions. In a public repo the check also fetches that version's provenance and matches the repository and workflow it names against this repository and the release caller. npm shows a package's Trusted Publishers only after a one-time password, so the check reads who published instead, needing no `npm login`: a Trusted Publisher added since the latest version shows as `ok` only after the first Release from CI. The provenance does not name the Environment, and a private repo's check does not check the workflow. A package whose registry is not npmjs.org is `n/a`: Trusted Publishing is npmjs.org's, as [ADR 0001](adr/0001-release-with-changesets-from-ci.md#consequences) says of `@zp/*` on GitLab.
 
-It exits 0 when every step is `ok` or `n/a`, 1 while one is `missing`, 3 when none is missing but one is `unknown`, and 2 when it cannot run, such as on a usage error or when `gh` cannot read `origin`, so a Consumer can list it under its `## Verify`.
+Its exit status, which `--help` lists, is 0 only when every step is `ok` or `n/a`, so a Consumer can list it under its `## Verify`.
 
 ### Apply the missing settings
 
@@ -117,14 +117,16 @@ With `--apply`, the script first makes each GitHub step the report would name `m
 
 It changes only steps that are missing, so running it again changes nothing. A step it lacks the access to change stays in the report as it was, and a failed request stops it with exit status 2, naming the request.
 
-The script adds no Trusted Publisher itself: npm asks for a one-time password even to read them, and only in a terminal. For each published package without one, the report prints the line that adds it, `npm trust github <package> --file <release caller> --repo <owner/name> [--env release] --allow-publish --yes --force`, which the user runs in their terminal after `npm login`, where npm asks for the password:
-
-- The workflow file is the release caller, not this repository's `release.yml`: npm checks the workflow the run started from, and both it and the called workflow need `id-token: write`. npm does not check the name when the Trusted Publisher is saved, as [ADR 0001](adr/0001-release-with-changesets-from-ci.md#consequences) says. The Environment `release` is given in a public repo only, and `--allow-publish` allows `npm publish`, not only `npm stage publish`.
-- `--force` turns npm's refusal to run in a project whose `devEngines` names pnpm into a warning.
-- A new Trusted Publisher expires unless it publishes within 2 days, so add it when a Release is ready to merge.
-
 The token should reach neither the agent nor the shell history, so an agent runs `--apply` without one and asks the user to run this line, which waits for the token to be pasted, then Enter:
 
 ```sh
 read -rs TOKEN && printf %s "$TOKEN" | bash <(gh api 'repos/duyquangnvx/workflows/contents/scripts/setup-consumer.sh?ref=v1' -H 'Accept: application/vnd.github.raw') --apply
 ```
+
+### Add the Trusted Publishers
+
+The script adds no Trusted Publisher itself, since npm needs the one-time password for that too, asking for it only in a terminal. For each published package without one, the report prints the line that adds it, `npm trust github <package> --file <release caller> --repo <owner/name> [--env release] --allow-publish --yes --force`, which the user runs in their terminal after `npm login`, where npm asks for the password:
+
+- The workflow file is the release caller, as [ADR 0001](adr/0001-release-with-changesets-from-ci.md#consequences) says: npm checks the workflow the run started from, and both it and the called workflow need `id-token: write`. The Environment `release` is given in a public repo only, and `--allow-publish` allows `npm publish`, not only `npm stage publish`.
+- `--force` turns npm's refusal to run in a project whose `devEngines` names pnpm into a warning.
+- A new Trusted Publisher expires unless it publishes within 2 days, so add it when a Release is ready to merge.
