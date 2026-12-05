@@ -35,6 +35,10 @@ runs:
 
         report=$(mktemp)
         CHANGESETS_OUTPUT="$report" pnpm exec changeset git-tag
+        if ! created=$(jq -r 'select(.type == "git-tag") | .tag' "$report"); then
+          echo "::error title=push-tags::cannot read the tags changeset git-tag reported in $report"
+          exit 1
+        fi
         # changeset git-tag reports a tag even when git tag failed to create it.
         while IFS= read -r tag; do
           [[ -z "$tag" ]] && continue
@@ -42,7 +46,7 @@ runs:
             echo "::error title=push-tags::changeset git-tag could not create $tag"
             exit 1
           fi
-        done < <(jq -r 'select(.type == "git-tag") | .tag' "$report")
+        done <<< "$created"
 
         on_origin() {
           local status=0
@@ -69,7 +73,6 @@ runs:
             echo "origin has $tag"
           elif git push -q origin "refs/tags/$tag"; then
             echo "pushed $tag"
-          # Another run may have pushed it meanwhile.
           elif on_origin "$tag"; then
             echo "origin has $tag"
           else
