@@ -94,7 +94,7 @@ Its jobs run [Changesets' own sub-actions](https://github.com/changesets/action)
 1. `select-mode`: fails when the branch's pre mode is wrong: `next` must be in pre mode with tag `beta`, and the Trunk and `release/<line>` must not be. Then `version` while a Changeset is pending, `publish` while the registry lacks the current version of a Publishable package, `none` otherwise.
 2. `version`: opens or updates the Version PR into the branch it ran on, titled `chore: version packages`.
 3. `pack`: runs the root `build` script, if any, and packs what the registry lacks. A Line skips it: Changesets refuses a custom dist-tag for packed tarballs.
-4. `publish`, in the Environment: publishes those tarballs through Trusted Publishing, onto `latest` from the Trunk and `beta` from `next`. On `release/<line>` it builds and runs `changeset publish --tag release-<line>` instead. It then pushes each Release's tag and creates a GitHub Release for it, with its changelog section as the notes, and fails if origin lacks a tag at the published commit: Changesets only warns when it cannot push one, and a later run does not retry it, so push it with `git push origin <tag>` from that commit.
+4. `publish`, in the Environment: publishes those tarballs through Trusted Publishing, onto `latest` from the Trunk and `beta` from `next`. On `release/<line>` it builds and runs `changeset publish --tag release-<line>` instead. It then pushes each Release's tag and, except on a Line, creates a GitHub Release for it, with its changelog section as the notes, and fails if origin lacks a tag at the published commit: Changesets only warns when it cannot push one, and a later run does not retry it, so push it with `git push origin <tag>` from that commit.
 
 A run with nothing to release ends after `select-mode`, without asking the Environment's reviewer. After a failed publish, use **Re-run all jobs**: it plans again and publishes only what the registry still lacks. **Re-run failed jobs** reuses the old plan, whose already-published versions fail on any registry but npmjs.org, because Changesets recognises only npmjs.org's wording for them.
 
@@ -108,7 +108,7 @@ When the Trunk has moved to a newer Line and an older one needs a fix, release i
 4. Merge the Version PR. Its versions publish to dist-tag `release-<line>`; `latest` stays on the newest Line.
 5. The Maintenance release's changelog stays on `release/<line>`. Port the fix to the Trunk with its own PR and Changeset if the newest Line needs it too.
 
-Its GitHub Release is marked the repository's latest, as each new one is.
+A Line gets no GitHub Release, only its tags: GitHub marks each new Release the repository's latest, so a Maintenance release would take that from the newest Line.
 
 ### Run a beta on `next`
 
