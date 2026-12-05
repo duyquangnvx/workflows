@@ -13,7 +13,7 @@ The workflows only compose community tools: pnpm, `publint`, `@arethetypeswrong/
 
 - Every user-visible change comes with a Changeset in `.changeset/`, written by whoever makes the change, a person or an agent. A refactor or a test-only change needs none.
 - Each package versions on its own. A Release is tagged `<pkg>@X.Y.Z` in a repo with several Publishable packages, and `vX.Y.Z` in a single-package repo.
-- On the Trunk, CI keeps a Version PR open that applies the pending Changesets. Merging it approves the Release; CI then publishes what the registry lacks, so a rerun after a failed publish finishes it safely.
+- On the Trunk, CI keeps a Version PR open that applies the pending Changesets. Merging it approves the Release; CI then publishes what the registry lacks, so rerunning a failed publish finishes it safely.
 - npmjs.org publishes through npm Trusted Publishing, with provenance on public repos. A public repo also gates the publish job with a GitHub Environment `release` that has a required reviewer.
 - A Maintenance release runs from branch `release/<line>` onto dist-tag `release-<line>`. A Prerelease runs from branch `next`, in Changesets pre mode, onto dist-tag `beta`.
 - When CI is down, release locally: `changeset version`, commit, then `changeset publish` (with `--otp` for npmjs.org).
@@ -96,7 +96,7 @@ Its jobs run [Changesets' own sub-actions](https://github.com/changesets/action)
 3. `pack`: runs the root `build` script, if any, and packs what the registry lacks.
 4. `publish`, in the Environment: publishes those tarballs through Trusted Publishing, then pushes each Release's tag and creates a GitHub Release for it, with its changelog section as the notes. It then fails if origin lacks a tag at the published commit: Changesets only warns when it cannot push one, and a later run does not retry it, so push it with `git push origin <tag>` from that commit.
 
-A run with nothing to release ends after `select-mode`, without asking the Environment's reviewer. A rerun after a failed publish publishes only what the registry still lacks.
+A run with nothing to release ends after `select-mode`, without asking the Environment's reviewer. After a failed publish, use **Re-run all jobs**: it plans again and publishes only what the registry still lacks. **Re-run failed jobs** reuses the old plan, whose already-published versions fail on any registry but npmjs.org, because Changesets recognises only npmjs.org's wording for them.
 
 ## Consumer setup
 
@@ -123,7 +123,7 @@ The [`self-test`](.github/workflows/self-test.yml) workflow runs on every pull r
 
 - `fixtures/good/` must pass `check-package`, called through the reusable workflow as a consumer calls it.
 - Every fixture also runs through the [setup](.github/actions/setup/action.yml) and [check-package](.github/actions/check-package/action.yml) actions the workflow is made of, with the expected outcome and the report lines it must contain. A fixture in `fixtures/broken/` must fail with its fault named. A reusable workflow's failure fails its caller's run, so the expected failures run through the action, where `continue-on-error` can catch them.
-- `fixtures/release/pair` goes through `release`'s sub-actions against a [Verdaccio](https://verdaccio.org) registry in a service container, never npmjs.org, as a repository of its own whose origin is a throwaway local one. It must publish the bumped package and the unpublished one at their versions, tag both, and then find nothing left to release; a forced rerun of `pack` and `publish` must succeed and publish nothing. The publish action pushes tags through the GitHub API, which would tag this repository, so the self-test pushes them to the throwaway origin itself.
+- `fixtures/release/pair` goes through `release`'s sub-actions against a [Verdaccio](https://verdaccio.org) registry in a service container, never npmjs.org, as a repository of its own whose origin is a throwaway local one. It must publish the bumped package and the unpublished one at their versions, tag both, and then find nothing left to release; a forced rerun of `pack` and `publish`, planning again, must succeed and publish nothing. The publish action pushes tags through the GitHub API, which would tag this repository, so the self-test pushes them to the throwaway origin itself.
 
 The self-test runs the actions and sub-actions, not `release.yml` itself: its job conditions, permissions, Environment and the `version` sub-action are checked only by `actionlint` and a consumer's first Release.
 
