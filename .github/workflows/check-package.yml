@@ -7,6 +7,12 @@ on:
         description: Directory of the pnpm project, relative to the repository root.
         type: string
         default: .
+      cli:
+        description: >-
+          Whether to install each package that has a bin from its tarball and check, with
+          agentcli's checkInstall, that the bin starts and reports its version.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -36,3 +42,4 @@ jobs:
       - uses: ./.workflows/.github/actions/check-package
         with:
           working-directory: ${{ inputs.working-directory }}
+          cli: ${{ inputs.cli }}

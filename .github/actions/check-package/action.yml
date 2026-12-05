@@ -1,13 +1,19 @@
 name: check-package
 description: >-
   Packs each publishable package of a set-up pnpm project and checks the tarball: its
-  package.json has a repository.url, publint passes, and attw passes when it has type declarations. Fails naming each package
+  package.json has a repository.url, publint passes, attw passes when it has type declarations,
+  and, with cli, an installed bin starts. Fails naming each package
   and the check it fails.
 
 inputs:
   working-directory:
     description: Directory of the pnpm project, relative to the repository root.
     default: .
+  cli:
+    description: >-
+      "true" to install each tarball that has a bin with npm and check that the bin starts, with
+      agentcli's checkInstall.
+    default: "false"
 
 outputs:
   report:
@@ -33,6 +39,9 @@ runs:
       env:
         REPORT: ${{ steps.prepare.outputs.report }}
         PACKS: ${{ steps.prepare.outputs.packs }}
+        CLI: ${{ inputs.cli }}
+        CHECK_INSTALL: ${{ github.action_path }}/check-install.mjs
+        AGENTCLI: "@duyquangnvx/agentcli@0.18.0"
         PUBLINT: publint@0.3.25
         ATTW: "@arethetypeswrong/cli@0.18.5"
         NO_COLOR: "1"
@@ -102,7 +111,38 @@ runs:
           else
             echo "- attw: skipped, the tarball has no type declarations" >> "$REPORT"
           fi
+
+          if [[ "$CLI" == true ]]; then
+            check_cli "$pkg" "$tgz" "$manifest"
+          fi
         }
+
+        check_cli() {
+          local pkg=$1 tgz=$2 manifest=$3 name installed out
+          if ! jq -e '.bin | . != null and . != {} and . != ""' <<< "$manifest" > /dev/null; then
+            echo "- checkInstall: skipped, the package has no bin" >> "$REPORT"
+            return
+          fi
+          name=$(jq -r .name <<< "$manifest")
+          installed=$(mktemp -d -p "$PACKS")
+          if [[ -f .npmrc ]]; then
+            cp .npmrc "$installed/"
+          fi
+          if ! out=$(npm install --prefix "$installed" --no-audit --no-fund --loglevel=error "$tgz" 2>&1); then
+            fail "$pkg" "npm install of the tarball" "$out"
+            return
+          fi
+          check "$pkg" checkInstall node "$checker/check-install.mjs" "$installed/node_modules/$name"
+        }
+
+        if [[ "$CLI" == true ]]; then
+          checker=$(mktemp -d -p "$PACKS")
+          cp "$CHECK_INSTALL" "$checker/"
+          if ! out=$(npm install --prefix "$checker" --no-audit --no-fund --loglevel=error "$AGENTCLI" 2>&1); then
+            echo "::error title=check-package::could not install $AGENTCLI for the CLI check: $out"
+            exit 1
+          fi
+        fi
 
         if ! listing=$(pnpm -r ls --depth -1 --json); then
           echo "::error title=check-package::pnpm -r ls failed in $PWD"

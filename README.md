@@ -41,6 +41,7 @@ jobs:
 | Input | Default | Meaning |
 | --- | --- | --- |
 | `working-directory` | `.` | Directory of the pnpm project, relative to the repository root |
+| `cli` | `false` | Whether to check that each package with a `bin` starts once installed, as an Agent CLI must |
 
 On Node 24, it:
 
@@ -50,6 +51,7 @@ On Node 24, it:
 4. Checks that each tarball's `package.json` has a non-empty `repository.url`. npm rejects a publish with provenance, as `release` makes on a public repo, whose `repository.url` does not name the repository it runs in, so set `"repository": { "type": "git", "url": "https://github.com/<owner>/<repo>" }`, with `directory` for a package in a monorepo.
 5. Runs `publint --strict` on each tarball.
 6. Runs `attw` on each tarball that holds type declarations: with profile `esm-only` for a package whose `type` is `module` and whose `exports` have no `require` condition, and `node16` otherwise. `node10` resolution is never checked.
+7. With `cli`, installs each tarball that has a `bin` with npm into a folder of its own and runs [agentcli's `checkInstall`](https://github.com/duyquangnvx/agentcli/blob/main/packages/agentcli/docs/reference/testkit.md#checkinstall) on it: the bin named after the package, or the only one, must exit 0 on `--version` and report the installed version as JSON. A file the bin needs but `files` leaves out fails here, though it runs from source. A package without a `bin` is skipped. npm reads the project's `.npmrc`, so a dependency from another registry installs.
 
 It fails when no package is publishable, and when packing or any check fails on any package. The job summary names each package and each check's result, with the tool's message for a failure.
 
@@ -147,6 +149,7 @@ Pin `@v1`. A change that breaks a caller moves to `@v2`.
 The [`self-test`](.github/workflows/self-test.yml) workflow runs on every pull request against the packages under [`fixtures/`](fixtures/):
 
 - `fixtures/good/` must pass `check-package`, called through the reusable workflow as a consumer calls it.
+- `fixtures/good/agent-cli`, an Agent CLI built on agentcli beside a library with no `bin`, and `fixtures/broken/cli-fails`, a CLI whose bin imports a file `files` leaves out, run with `cli` on; `cli-fails` also runs with it off, where it passes.
 - Every fixture also runs through the [setup](.github/actions/setup/action.yml) and [check-package](.github/actions/check-package/action.yml) actions the workflow is made of, with the expected outcome and the report lines it must contain. A fixture in `fixtures/broken/` must fail with its fault named. A reusable workflow's failure fails its caller's run, so the expected failures run through the action, where `continue-on-error` can catch them.
 - `fixtures/release/pair` goes through `release`'s sub-actions against a [Verdaccio](https://verdaccio.org) registry in a service container, never npmjs.org, as a repository of its own whose origin is a throwaway local one. It must publish the bumped package and the unpublished one at their versions, tag both, and then find nothing left to release. With a tag lost from origin, `push-tags` must fail while origin rejects tag pushes and then push it back. A forced rerun of `pack` and `publish`, planning again, must succeed and publish nothing. The publish action pushes tags through the GitHub API, which would tag this repository, so the self-test leaves that to `push-tags`.
 - `fixtures/release/branches` has a build, an install script and a `prepublishOnly` that fails. It goes the same way through a Maintenance release, in [`self-test-line`](.github/workflows/self-test-line.yml), which builds, uploads the built tree, installs again from a clean tree with scripts off, downloads it, and must publish the built file onto `release-1`, leaving `latest` on 2.0.0. It also goes through a Prerelease, in [`self-test-prerelease`](.github/workflows/self-test-prerelease.yml), which must land on `beta` and leave `latest` on 1.0.0, and then leaves pre mode, merges into the Trunk and must publish the stable version onto `latest`, leaving `beta` alone. That one also checks the pre mode rules on each kind of branch. Each is a workflow of its own because `select-mode` uploads its plan under a name only one job per run can use.
