@@ -12,6 +12,7 @@ The workflows only compose community tools: pnpm, `publint`, `@arethetypeswrong/
 ## Conventions
 
 - Every user-visible change comes with a Changeset in `.changeset/`, written by whoever makes the change, a person or an agent. A refactor or a test-only change needs none.
+- A Changeset for a breaking change, a `major` bump or a `minor` one below 1.0, says in its text how to upgrade: the generated CHANGELOG has no separate upgrade section, and agents read the CHANGELOG to upgrade.
 - Each package versions on its own. A Release is tagged `<pkg>@X.Y.Z` in a repo with several Publishable packages, and `vX.Y.Z` in a single-package repo.
 - On the Trunk, CI keeps a Version PR open that applies the pending Changesets. Merging it approves the Release; CI then publishes what the registry lacks, so rerunning a failed publish finishes it safely.
 - npmjs.org publishes through npm Trusted Publishing, with provenance on public repos. A public repo also gates the publish job with a GitHub Environment `release` that has a required reviewer.
@@ -53,7 +54,7 @@ It fails when no package is publishable, and when packing or any check fails on 
 
 ## `release`
 
-Call it from a workflow that runs on push to the Trunk:
+Call it from a workflow that runs on push to the Trunk, to each Line's `release/<line>` and to `next`:
 
 ```yaml
 # .github/workflows/release.yml
@@ -61,7 +62,7 @@ name: release
 
 on:
   push:
-    branches: [main]
+    branches: [main, "release/*", next]
 
 permissions: {}
 
@@ -82,7 +83,7 @@ The caller grants every permission a job of `release` uses; each job then takes 
 
 | Input | Default | Meaning |
 | --- | --- | --- |
-| `trunk` | `main` | The Trunk. A run on another branch fails, and so does one whose `.changeset/config.json` names another `baseBranch`. |
+| `trunk` | `main` | The Trunk. A run fails on a branch other than the Trunk, `release/<line>` or `next`, and when `.changeset/config.json` names another `baseBranch`. |
 | `environment` | none | GitHub Environment the publish job runs in, such as `release`. |
 
 | Secret | Meaning |
@@ -91,12 +92,35 @@ The caller grants every permission a job of `release` uses; each job then takes 
 
 Its jobs run [Changesets' own sub-actions](https://github.com/changesets/action), on Node 24 with the project's pnpm:
 
-1. `select-mode`: `version` while a Changeset is pending, `publish` while the registry lacks the current version of a Publishable package, `none` otherwise.
-2. `version`: opens or updates the Version PR, titled `chore: version packages`.
-3. `pack`: runs the root `build` script, if any, and packs what the registry lacks.
-4. `publish`, in the Environment: publishes those tarballs through Trusted Publishing, then pushes each Release's tag and creates a GitHub Release for it, with its changelog section as the notes. It then fails if origin lacks a tag at the published commit: Changesets only warns when it cannot push one, and a later run does not retry it, so push it with `git push origin <tag>` from that commit.
+1. `select-mode`: fails when the branch's pre mode is wrong: `next` must be in pre mode with tag `beta`, and the Trunk and `release/<line>` must not be. Then `version` while a Changeset is pending, `publish` while the registry lacks the current version of a Publishable package, `none` otherwise.
+2. `version`: opens or updates the Version PR into the branch it ran on, titled `chore: version packages`.
+3. `pack`: runs the root `build` script, if any, and packs what the registry lacks. A Line uploads its built working tree instead, without `node_modules`, because Changesets refuses a custom dist-tag for packed tarballs.
+4. `publish`, in the Environment: publishes those tarballs through Trusted Publishing, onto `latest` from the Trunk and `beta` from `next`. A Line downloads its built tree and runs `changeset publish --tag release-<line>`. It then pushes each Release's tag and, except on a Line, creates a GitHub Release for it with its changelog section as the notes. Last, it tags each package's current version and pushes every tag at the published commit that origin lacks, failing only when a push fails: Changesets only warns when it cannot push a tag.
+5. `repair-tags`, when there is nothing to release: does the same tagging and pushing, so a rerun of a Release whose tags did not reach origin pushes them. It tags the commit it runs on, so a tag can land on a later commit than the Version PR's merge.
 
-A run with nothing to release ends after `select-mode`, without asking the Environment's reviewer. After a failed publish, use **Re-run all jobs**: it plans again and publishes only what the registry still lacks. **Re-run failed jobs** reuses the old plan, whose already-published versions fail on any registry but npmjs.org, because Changesets recognises only npmjs.org's wording for them.
+Only `pack` runs the project's scripts. Every other job installs and publishes with lifecycle scripts off, so neither its token nor its Trusted Publishing identity reaches them; a `prepublishOnly` or `prepack` script does not run, so build in the root `build` script.
+
+A run with nothing to release runs only `repair-tags` after `select-mode`, without asking the Environment's reviewer. After a failed publish or tag push, use **Re-run all jobs**: it plans again and publishes only what the registry still lacks. **Re-run failed jobs** reuses the old plan, whose already-published versions fail on any registry but npmjs.org, because Changesets recognises only npmjs.org's wording for them.
+
+### Cut a Maintenance release
+
+When the Trunk has moved to a newer Line and an older one needs a fix, release it from that Line's branch. A Line is `major` from 1.0 and `major.minor` below it, so the branch for 1.x is `release/1` and for 0.38.x `release/0.38`.
+
+1. Branch `release/<line>` from the last Release on that Line, such as `git switch -c release/1 @scope/pkg@1.4.2` (or `v1.4.2` in a single-package repo), and push it.
+2. Add the branch to your ruleset like the Trunk, if you protect it.
+3. Open the fix as a PR into `release/<line>`, with a Changeset. Merging it opens a Version PR into `release/<line>`.
+4. Merge the Version PR. Its versions publish to dist-tag `release-<line>`; `latest` stays on the newest Line.
+5. The Maintenance release's changelog stays on `release/<line>`. Port the fix to the Trunk with its own PR and Changeset if the newest Line needs it too.
+
+A Line gets no GitHub Release, only its tags: GitHub marks each new Release the repository's latest, so a Maintenance release would take that from the newest Line.
+
+### Run a Prerelease on `next`
+
+1. Branch `next` from the Trunk. On it, run `pnpm changeset pre enter beta`, commit `.changeset/pre.json` and push.
+2. Open changes as PRs into `next`, each with a Changeset. Merging one opens a Version PR into `next`, whose versions are Prereleases such as `2.0.0-beta.0`.
+3. Merge the Version PR. Its versions publish to dist-tag `beta`; `latest` stays on the Trunk's Release. A package that has never been published gets `latest` from the registry for its first version, even as a Prerelease.
+4. To ship the stable Release, branch from `next`, run `pnpm changeset pre exit`, commit, and open that branch as a PR into the Trunk. Merging it opens the Trunk's Version PR, which turns the Prereleases into the stable versions.
+5. Delete `next`, or keep it for the next Prerelease: merge the Trunk into it, run `pnpm changeset pre enter beta` if the merge left pre mode, and commit that before pushing, since a push of `next` outside pre mode fails `release`.
 
 ## Consumer setup
 
@@ -106,7 +130,7 @@ The project uses pnpm 11.1.3 or later. `pnpm publish` does Trusted Publishing it
 2. Add Changesets: `pnpm add -Dw @changesets/cli@^3`, then `pnpm changeset init`. In `.changeset/config.json`, set `"access": "public"` for public scoped packages.
 3. Keep registry mappings, such as `@scope:registry=`, in the project's `.npmrc`, not in `publishConfig.registry`: with pnpm, Changesets asks the `.npmrc` registry whether a version is already published. Keep tokens out of the project's `.npmrc`, which pnpm reads no environment variables in.
 4. In the repository's settings, under Actions > General, allow GitHub Actions to create and approve pull requests.
-5. Add the caller workflow for `release` above. In a public repo, create the GitHub Environment `release` with yourself as required reviewer, and pass `environment: release`. GitHub Free gives a private repo no Environments, so there the Version PR merge is the only gate.
+5. Add the caller workflow for `release` above. In a public repo, create the GitHub Environment `release` with yourself as required reviewer, allow the Trunk, `release/*` and `next` as its deployment branches, and pass `environment: release`. GitHub rejects a publish job from a branch the Environment does not allow, so a Line or a Prerelease would fail to publish. GitHub Free gives a private repo no Environments, so there the Version PR merge is the only gate.
 6. On npmjs.com, add a Trusted Publisher to each package, under its Settings:
    - Repository: this repository. Workflow filename: the caller's, such as `release.yml`, not this repository's `release.yml`. npm checks the workflow the run started from, and both it and the called workflow need `id-token: write`.
    - Environment: `release` in a public repo, empty otherwise.
@@ -123,7 +147,8 @@ The [`self-test`](.github/workflows/self-test.yml) workflow runs on every pull r
 
 - `fixtures/good/` must pass `check-package`, called through the reusable workflow as a consumer calls it.
 - Every fixture also runs through the [setup](.github/actions/setup/action.yml) and [check-package](.github/actions/check-package/action.yml) actions the workflow is made of, with the expected outcome and the report lines it must contain. A fixture in `fixtures/broken/` must fail with its fault named. A reusable workflow's failure fails its caller's run, so the expected failures run through the action, where `continue-on-error` can catch them.
-- `fixtures/release/pair` goes through `release`'s sub-actions against a [Verdaccio](https://verdaccio.org) registry in a service container, never npmjs.org, as a repository of its own whose origin is a throwaway local one. It must publish the bumped package and the unpublished one at their versions, tag both, and then find nothing left to release; a forced rerun of `pack` and `publish`, planning again, must succeed and publish nothing. The publish action pushes tags through the GitHub API, which would tag this repository, so the self-test pushes them to the throwaway origin itself.
+- `fixtures/release/pair` goes through `release`'s sub-actions against a [Verdaccio](https://verdaccio.org) registry in a service container, never npmjs.org, as a repository of its own whose origin is a throwaway local one. It must publish the bumped package and the unpublished one at their versions, tag both, and then find nothing left to release. With a tag lost from origin, `push-tags` must fail while origin rejects tag pushes and then push it back. A forced rerun of `pack` and `publish`, planning again, must succeed and publish nothing. The publish action pushes tags through the GitHub API, which would tag this repository, so the self-test leaves that to `push-tags`.
+- `fixtures/release/branches` has a build, an install script and a `prepublishOnly` that fails. It goes the same way through a Maintenance release, in [`self-test-line`](.github/workflows/self-test-line.yml), which builds, uploads the built tree, installs again from a clean tree with scripts off, downloads it, and must publish the built file onto `release-1`, leaving `latest` on 2.0.0. It also goes through a Prerelease, in [`self-test-prerelease`](.github/workflows/self-test-prerelease.yml), which must land on `beta` and leave `latest` on 1.0.0, and then leaves pre mode, merges into the Trunk and must publish the stable version onto `latest`, leaving `beta` alone. That one also checks the pre mode rules on each kind of branch. Each is a workflow of its own because `select-mode` uploads its plan under a name only one job per run can use.
 
 The self-test runs the actions and sub-actions, not `release.yml` itself: its job conditions, permissions, Environment and the `version` sub-action are checked only by `actionlint` and a consumer's first Release.
 

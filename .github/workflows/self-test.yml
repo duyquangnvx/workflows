@@ -31,8 +31,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Each expect line is "<package>: <line of its report section>"; the report must
-          # have a section for exactly the packages named.
           - fixture: fixtures/good/typed-lib
             outcome: success
             expect: |
@@ -63,7 +61,7 @@ jobs:
               @fixture/pack-fails-bad@1.0.0: prepack: build output missing
               @fixture/pack-fails-ok@1.0.0: - publint: passed
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -116,58 +114,19 @@ jobs:
           - 4873:4873
     env:
       FIXTURE: .release-test/pair
-      REGISTRY: http://localhost:4873
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Sign in to Verdaccio
-        run: |
-          set -euo pipefail
-          for _ in $(seq 30); do
-            curl -sf "$REGISTRY/-/ping" > /dev/null && break
-            sleep 1
-          done
-          token=$(curl -sf -X PUT -H 'content-type: application/json' \
-            -d '{"name":"ci","password":"ci-password"}' \
-            "$REGISTRY/-/user/org.couchdb.user:ci" | jq -er .token)
-          echo "::add-mask::$token"
-          # pnpm reads no environment variables in a project .npmrc, so the token goes in ~/.npmrc.
-          echo "//localhost:4873/:_authToken=$token" >> ~/.npmrc
-
-      - name: Assert the registry has none of the fixture's packages
-        run: |
-          set -euo pipefail
-          for pkg in @fixture/release-a @fixture/release-b; do
-            status=$(curl -s -o /dev/null -w '%{http_code}' "$REGISTRY/${pkg/\//%2f}")
-            if [[ "$status" != 404 ]]; then
-              echo "::error::$REGISTRY answers $status for $pkg, expected 404: the name may exist on npmjs.org, which Verdaccio proxies"
-              exit 1
-            fi
-          done
-
-      - name: Make the fixture its own repository with a throwaway origin
-        run: |
-          set -euo pipefail
-          mkdir -p "$(dirname "$FIXTURE")"
-          cp -R fixtures/release/pair "$FIXTURE"
-          git init -q --bare -b main "$RUNNER_TEMP/origin.git"
-          cd "$FIXTURE"
-          git init -q -b main
-          git config user.name ci
-          git config user.email ci@example.invalid
-          git add -A
-          git commit -q -m "chore: fixture"
-          git remote add origin "$RUNNER_TEMP/origin.git"
-          git push -q origin main
-
-      - uses: ./.github/actions/setup
+      - uses: ./.github/actions/release-fixture
         with:
-          working-directory: ${{ env.FIXTURE }}
+          fixture: fixtures/release/pair
+          path: ${{ env.FIXTURE }}
+          packages: "@fixture/release-a @fixture/release-b"
 
       - id: mode-pending
-        uses: changesets/action/select-mode@v2.1.2
+        uses: changesets/action/select-mode@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
         with:
           cwd: ${{ env.FIXTURE }}
 
@@ -181,61 +140,84 @@ jobs:
           git push -q origin main
 
       - id: mode-merged
-        uses: changesets/action/select-mode@v2.1.2
+        uses: changesets/action/select-mode@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
         with:
           cwd: ${{ env.FIXTURE }}
 
       - id: pack
-        uses: changesets/action/pack@v2.1.2
+        uses: changesets/action/pack@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
         with:
           cwd: ${{ env.FIXTURE }}
           publish-plan-artifact-id: ${{ steps.mode-merged.outputs.publish-plan-artifact-id }}
 
       # The workflow lets the action push tags through the GitHub API, which here would tag this repository.
       - id: publish
-        uses: changesets/action/publish@v2.1.2
+        uses: changesets/action/publish@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
+        env:
+          pnpm_config_ignore_scripts: "true"
         with:
           cwd: ${{ env.FIXTURE }}
           pack-dir-artifact-id: ${{ steps.pack.outputs.pack-dir-artifact-id }}
           push-git-tags: false
           create-github-releases: false
 
-      - id: tags-unpushed
-        continue-on-error: true
-        uses: ./.github/actions/check-tags
-        with:
-          working-directory: ${{ env.FIXTURE }}
-
-      - name: Push the tags, as the publish action does through the GitHub API
-        working-directory: ${{ env.FIXTURE }}
-        run: git push -q origin --tags
-
-      - uses: ./.github/actions/check-tags
+      - uses: ./.github/actions/push-tags
         with:
           working-directory: ${{ env.FIXTURE }}
 
       - id: mode-released
-        uses: changesets/action/select-mode@v2.1.2
+        uses: changesets/action/select-mode@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
         with:
           cwd: ${{ env.FIXTURE }}
 
+      - name: Lose a tag, standing in for a tag push that failed, and block tag pushes on origin
+        working-directory: ${{ env.FIXTURE }}
+        run: |
+          set -euo pipefail
+          git push -q origin --delete refs/tags/@fixture/release-b@0.3.0
+          git tag -l | xargs -r git tag -d > /dev/null
+          origin=$(git remote get-url origin)
+          printf '#!/bin/sh\necho "tag pushes are blocked"\nexit 1\n' > "$origin/hooks/pre-receive"
+          chmod +x "$origin/hooks/pre-receive"
+
+      - id: push-blocked
+        continue-on-error: true
+        uses: ./.github/actions/push-tags
+        with:
+          working-directory: ${{ env.FIXTURE }}
+
+      - name: Unblock tag pushes on origin and lose the local tags again, as a fresh checkout has none
+        working-directory: ${{ env.FIXTURE }}
+        run: |
+          set -euo pipefail
+          rm "$(git remote get-url origin)/hooks/pre-receive"
+          git tag -l | xargs -r git tag -d > /dev/null
+
+      - id: mode-rerun
+        uses: changesets/action/select-mode@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
+        with:
+          cwd: ${{ env.FIXTURE }}
+
+      - name: Repair the tag, as the rerun's repair-tags job does
+        uses: ./.github/actions/push-tags
+        with:
+          working-directory: ${{ env.FIXTURE }}
+
       - name: Pack again, as a forced rerun does, from a plan made now
         id: pack-rerun
-        uses: changesets/action/pack@v2.1.2
+        uses: changesets/action/pack@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
         with:
           cwd: ${{ env.FIXTURE }}
 
       - id: publish-rerun
-        uses: changesets/action/publish@v2.1.2
+        uses: changesets/action/publish@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
+        env:
+          pnpm_config_ignore_scripts: "true"
         with:
           cwd: ${{ env.FIXTURE }}
           pack-dir-artifact-id: ${{ steps.pack-rerun.outputs.pack-dir-artifact-id }}
           push-git-tags: false
           create-github-releases: false
-
-      - uses: ./.github/actions/check-tags
-        with:
-          working-directory: ${{ env.FIXTURE }}
 
       - name: Assert modes, versions and tags
         working-directory: ${{ env.FIXTURE }}
@@ -243,10 +225,11 @@ jobs:
           MODE_PENDING: ${{ steps.mode-pending.outputs.mode }}
           MODE_MERGED: ${{ steps.mode-merged.outputs.mode }}
           MODE_RELEASED: ${{ steps.mode-released.outputs.mode }}
+          MODE_RERUN: ${{ steps.mode-rerun.outputs.mode }}
           PUBLISHED: ${{ steps.publish.outputs.published }}
           PUBLISHED_PACKAGES: ${{ steps.publish.outputs.published-packages }}
           PUBLISHED_RERUN: ${{ steps.publish-rerun.outputs.published }}
-          TAGS_UNPUSHED: ${{ steps.tags-unpushed.outcome }}
+          PUSH_BLOCKED: ${{ steps.push-blocked.outcome }}
         run: |
           set -euo pipefail
           status=0
@@ -261,6 +244,7 @@ jobs:
           expect "mode with a Changeset pending" "$MODE_PENDING" version
           expect "mode after the Version PR" "$MODE_MERGED" publish
           expect "mode after the Release" "$MODE_RELEASED" none
+          expect "mode on a rerun with a tag missing" "$MODE_RERUN" none
           expect "published" "$PUBLISHED" true
           expect "published packages" \
             "$(jq -c 'sort_by(.name)' <<< "$PUBLISHED_PACKAGES")" \
@@ -269,12 +253,12 @@ jobs:
             "$(npm view @fixture/release-a versions --json | jq -c "[.] | flatten")" '["2.1.0"]'
           expect "@fixture/release-b versions on the registry" \
             "$(npm view @fixture/release-b versions --json | jq -c "[.] | flatten")" '["0.3.0"]'
-          expect "tags at HEAD" \
-            "$(git tag --points-at HEAD | sort | paste -sd ' ' -)" \
-            "@fixture/release-a@2.1.0 @fixture/release-b@0.3.0"
+          expect "commit of the repaired tag on origin" \
+            "$(git ls-remote origin 'refs/tags/@fixture/release-b@0.3.0^{}' | cut -f1)" \
+            "$(git rev-parse HEAD)"
           expect "tags on origin" \
             "$(git ls-remote --tags origin | sed -n 's#.*refs/tags/##p' | grep -v '\^{}$' | sort | paste -sd ' ' -)" \
             "@fixture/release-a@2.1.0 @fixture/release-b@0.3.0"
-          expect "check-tags before the tags were pushed" "$TAGS_UNPUSHED" failure
+          expect "push-tags while origin blocks tag pushes" "$PUSH_BLOCKED" failure
           expect "published by the forced rerun" "$PUBLISHED_RERUN" false
           exit "$status"
