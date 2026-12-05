@@ -171,8 +171,7 @@ jobs:
         with:
           cwd: ${{ env.FIXTURE }}
 
-      # Stands in for merging the Version PR, which changesets/action/version opens.
-      - name: Apply the Changesets
+      - name: Apply the Changesets, standing in for merging the Version PR
         working-directory: ${{ env.FIXTURE }}
         run: |
           set -euo pipefail
