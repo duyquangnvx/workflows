@@ -67,6 +67,10 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: ./.github/actions/setup
+        with:
+          working-directory: ${{ matrix.fixture }}
+
       - id: check
         continue-on-error: true
         uses: ./.github/actions/check-package
@@ -99,4 +103,178 @@ jobs:
             section=$(awk -v head="## $pkg" '$0 == head { on = 1; next } /^## / { on = 0 } on' "$REPORT")
             grep -qF -- "$line" <<< "$section" || fail "report section $pkg lacks: $line"
           done <<< "$EXPECT"
+          exit "$status"
+
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    services:
+      verdaccio:
+        image: verdaccio/verdaccio:6.11.4@sha256:12aa308710fae79576f9901bdcf5caf06dcb2abee52f6d6a25c2ee98fff32614
+        ports:
+          - 4873:4873
+    env:
+      FIXTURE: .release-test/pair
+      REGISTRY: http://localhost:4873
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Sign in to Verdaccio
+        run: |
+          set -euo pipefail
+          for _ in $(seq 30); do
+            curl -sf "$REGISTRY/-/ping" > /dev/null && break
+            sleep 1
+          done
+          token=$(curl -sf -X PUT -H 'content-type: application/json' \
+            -d '{"name":"ci","password":"ci-password"}' \
+            "$REGISTRY/-/user/org.couchdb.user:ci" | jq -er .token)
+          echo "::add-mask::$token"
+          # pnpm reads no environment variables in a project .npmrc, so the token goes in ~/.npmrc.
+          echo "//localhost:4873/:_authToken=$token" >> ~/.npmrc
+
+      - name: Assert the registry has none of the fixture's packages
+        run: |
+          set -euo pipefail
+          for pkg in @fixture/release-a @fixture/release-b; do
+            status=$(curl -s -o /dev/null -w '%{http_code}' "$REGISTRY/${pkg/\//%2f}")
+            if [[ "$status" != 404 ]]; then
+              echo "::error::$REGISTRY answers $status for $pkg, expected 404: the name may exist on npmjs.org, which Verdaccio proxies"
+              exit 1
+            fi
+          done
+
+      - name: Make the fixture its own repository with a throwaway origin
+        run: |
+          set -euo pipefail
+          mkdir -p "$(dirname "$FIXTURE")"
+          cp -R fixtures/release/pair "$FIXTURE"
+          git init -q --bare -b main "$RUNNER_TEMP/origin.git"
+          cd "$FIXTURE"
+          git init -q -b main
+          git config user.name ci
+          git config user.email ci@example.invalid
+          git add -A
+          git commit -q -m "chore: fixture"
+          git remote add origin "$RUNNER_TEMP/origin.git"
+          git push -q origin main
+
+      - uses: ./.github/actions/setup
+        with:
+          working-directory: ${{ env.FIXTURE }}
+
+      - id: mode-pending
+        uses: changesets/action/select-mode@v2.1.2
+        with:
+          cwd: ${{ env.FIXTURE }}
+
+      - name: Apply the Changesets, standing in for merging the Version PR
+        working-directory: ${{ env.FIXTURE }}
+        run: |
+          set -euo pipefail
+          pnpm changeset version
+          git add -A
+          git commit -q -m "chore: version packages"
+          git push -q origin main
+
+      - id: mode-merged
+        uses: changesets/action/select-mode@v2.1.2
+        with:
+          cwd: ${{ env.FIXTURE }}
+
+      - id: pack
+        uses: changesets/action/pack@v2.1.2
+        with:
+          cwd: ${{ env.FIXTURE }}
+          publish-plan-artifact-id: ${{ steps.mode-merged.outputs.publish-plan-artifact-id }}
+
+      # The workflow lets the action push tags through the GitHub API, which here would tag this repository.
+      - id: publish
+        uses: changesets/action/publish@v2.1.2
+        with:
+          cwd: ${{ env.FIXTURE }}
+          pack-dir-artifact-id: ${{ steps.pack.outputs.pack-dir-artifact-id }}
+          push-git-tags: false
+          create-github-releases: false
+
+      - id: tags-unpushed
+        continue-on-error: true
+        uses: ./.github/actions/check-tags
+        with:
+          working-directory: ${{ env.FIXTURE }}
+
+      - name: Push the tags, as the publish action does through the GitHub API
+        working-directory: ${{ env.FIXTURE }}
+        run: git push -q origin --tags
+
+      - uses: ./.github/actions/check-tags
+        with:
+          working-directory: ${{ env.FIXTURE }}
+
+      - id: mode-released
+        uses: changesets/action/select-mode@v2.1.2
+        with:
+          cwd: ${{ env.FIXTURE }}
+
+      - name: Pack again, as a forced rerun does, from a plan made now
+        id: pack-rerun
+        uses: changesets/action/pack@v2.1.2
+        with:
+          cwd: ${{ env.FIXTURE }}
+
+      - id: publish-rerun
+        uses: changesets/action/publish@v2.1.2
+        with:
+          cwd: ${{ env.FIXTURE }}
+          pack-dir-artifact-id: ${{ steps.pack-rerun.outputs.pack-dir-artifact-id }}
+          push-git-tags: false
+          create-github-releases: false
+
+      - uses: ./.github/actions/check-tags
+        with:
+          working-directory: ${{ env.FIXTURE }}
+
+      - name: Assert modes, versions and tags
+        working-directory: ${{ env.FIXTURE }}
+        env:
+          MODE_PENDING: ${{ steps.mode-pending.outputs.mode }}
+          MODE_MERGED: ${{ steps.mode-merged.outputs.mode }}
+          MODE_RELEASED: ${{ steps.mode-released.outputs.mode }}
+          PUBLISHED: ${{ steps.publish.outputs.published }}
+          PUBLISHED_PACKAGES: ${{ steps.publish.outputs.published-packages }}
+          PUBLISHED_RERUN: ${{ steps.publish-rerun.outputs.published }}
+          TAGS_UNPUSHED: ${{ steps.tags-unpushed.outcome }}
+        run: |
+          set -euo pipefail
+          status=0
+          expect() {
+            if [[ "$2" == "$3" ]]; then
+              echo "$1: $2"
+            else
+              echo "::error::$1 is '$2', expected '$3'"
+              status=1
+            fi
+          }
+          expect "mode with a Changeset pending" "$MODE_PENDING" version
+          expect "mode after the Version PR" "$MODE_MERGED" publish
+          expect "mode after the Release" "$MODE_RELEASED" none
+          expect "published" "$PUBLISHED" true
+          expect "published packages" \
+            "$(jq -c 'sort_by(.name)' <<< "$PUBLISHED_PACKAGES")" \
+            '[{"name":"@fixture/release-a","version":"2.1.0"},{"name":"@fixture/release-b","version":"0.3.0"}]'
+          expect "@fixture/release-a versions on the registry" \
+            "$(npm view @fixture/release-a versions --json | jq -c "[.] | flatten")" '["2.1.0"]'
+          expect "@fixture/release-b versions on the registry" \
+            "$(npm view @fixture/release-b versions --json | jq -c "[.] | flatten")" '["0.3.0"]'
+          expect "tags at HEAD" \
+            "$(git tag --points-at HEAD | sort | paste -sd ' ' -)" \
+            "@fixture/release-a@2.1.0 @fixture/release-b@0.3.0"
+          expect "tags on origin" \
+            "$(git ls-remote --tags origin | sed -n 's#.*refs/tags/##p' | grep -v '\^{}$' | sort | paste -sd ' ' -)" \
+            "@fixture/release-a@2.1.0 @fixture/release-b@0.3.0"
+          expect "check-tags before the tags were pushed" "$TAGS_UNPUSHED" failure
+          expect "published by the forced rerun" "$PUBLISHED_RERUN" false
           exit "$status"

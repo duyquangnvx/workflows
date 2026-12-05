@@ -1,5 +1,5 @@
 paths:
-  .github/workflows/check-package.yml:
+  .github/workflows/*.yml:
     ignore:
       # actionlint 1.7.12 predates job.workflow_repository and job.workflow_sha (GitHub, 2026-04);
       # drop this once lint.yml pins an actionlint that knows them.

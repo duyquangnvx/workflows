@@ -1,0 +1,9 @@
+{
+  "name": "@fixture/release-a",
+  "version": "2.0.1",
+  "description": "Released apart from @fixture/release-b.",
+  "license": "MIT",
+  "type": "module",
+  "exports": "./lib/index.js",
+  "files": ["lib"]
+}
