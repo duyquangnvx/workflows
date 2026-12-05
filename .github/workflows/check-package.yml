@@ -7,6 +7,10 @@ on:
         description: Directory of the pnpm project, relative to the repository root.
         type: string
         default: .
+      cli:
+        description: Turns on the CLI check that the check-package action's cli input describes.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -36,3 +40,4 @@ jobs:
       - uses: ./.workflows/.github/actions/check-package
         with:
           working-directory: ${{ inputs.working-directory }}
+          cli: ${{ inputs.cli }}

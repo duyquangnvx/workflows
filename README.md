@@ -41,15 +41,17 @@ jobs:
 | Input | Default | Meaning |
 | --- | --- | --- |
 | `working-directory` | `.` | Directory of the pnpm project, relative to the repository root |
+| `cli` | `false` | Turns on the CLI check, step 7 below; the [action's `cli` input](.github/actions/check-package/action.yml) defines it |
 
 On Node 24, it:
 
 1. Installs with `pnpm install --frozen-lockfile`, using the pnpm version the project's `packageManager` names.
 2. Runs the project's root `build` script, if it has one. A monorepo's root `build` builds every package, as `pnpm -r build` does.
 3. Packs each Publishable package with `pnpm pack`.
-4. Checks that each tarball's `package.json` has a non-empty `repository.url`. npm rejects a publish with provenance, as `release` makes on a public repo, whose `repository.url` does not name the repository it runs in, so set `"repository": { "type": "git", "url": "https://github.com/<owner>/<repo>" }`, with `directory` for a package in a monorepo.
+4. Checks that each tarball's `package.json` has `repository` as an object with a non-empty `url`; a string, such as `github:owner/repo`, which pnpm 10 packs as it is, fails. npm rejects a publish with provenance, as `release` makes on a public repo, whose `repository.url` does not name the repository it runs in, so set `"repository": { "type": "git", "url": "https://github.com/<owner>/<repo>" }`, with `directory` for a package in a monorepo.
 5. Runs `publint --strict` on each tarball.
 6. Runs `attw` on each tarball that holds type declarations: with profile `esm-only` for a package whose `type` is `module` and whose `exports` have no `require` condition, and `node16` otherwise. `node10` resolution is never checked.
+7. With `cli`, installs every tarball together with npm, so a CLI's dependency on a sibling package resolves to that sibling's tarball, and runs [agentcli's `checkInstall`](https://github.com/duyquangnvx/agentcli/blob/main/packages/agentcli/docs/reference/testkit.md#checkinstall) on each package that has a `bin`, as an Agent CLI must pass. A file the bin needs but `files` leaves out fails here, though it runs from source. npm reads the project's `.npmrc`, so a dependency from another registry installs.
 
 It fails when no package is publishable, and when packing or any check fails on any package. The job summary names each package and each check's result, with the tool's message for a failure.
 
@@ -147,6 +149,7 @@ Pin `@v1`. A change that breaks a caller moves to `@v2`.
 The [`self-test`](.github/workflows/self-test.yml) workflow runs on every pull request against the packages under [`fixtures/`](fixtures/):
 
 - `fixtures/good/` must pass `check-package`, called through the reusable workflow as a consumer calls it.
+- `fixtures/good/agent-cli`, an Agent CLI built on agentcli that depends on an unpublished sibling library with no `bin`, and `fixtures/broken/cli-fails`, a CLI whose bin imports a file `files` leaves out, run with `cli` on; `cli-fails` also runs with it off, where it passes.
 - Every fixture also runs through the [setup](.github/actions/setup/action.yml) and [check-package](.github/actions/check-package/action.yml) actions the workflow is made of, with the expected outcome and the report lines it must contain. A fixture in `fixtures/broken/` must fail with its fault named. A reusable workflow's failure fails its caller's run, so the expected failures run through the action, where `continue-on-error` can catch them.
 - `fixtures/release/pair` goes through `release`'s sub-actions against a [Verdaccio](https://verdaccio.org) registry in a service container, never npmjs.org, as a repository of its own whose origin is a throwaway local one. It must publish the bumped package and the unpublished one at their versions, tag both, and then find nothing left to release. With a tag lost from origin, `push-tags` must fail while origin rejects tag pushes and then push it back. A forced rerun of `pack` and `publish`, planning again, must succeed and publish nothing. The publish action pushes tags through the GitHub API, which would tag this repository, so the self-test leaves that to `push-tags`.
 - `fixtures/release/branches` has a build, an install script and a `prepublishOnly` that fails. It goes the same way through a Maintenance release, in [`self-test-line`](.github/workflows/self-test-line.yml), which builds, uploads the built tree, installs again from a clean tree with scripts off, downloads it, and must publish the built file onto `release-1`, leaving `latest` on 2.0.0. It also goes through a Prerelease, in [`self-test-prerelease`](.github/workflows/self-test-prerelease.yml), which must land on `beta` and leave `latest` on 1.0.0, and then leaves pre mode, merges into the Trunk and must publish the stable version onto `latest`, leaving `beta` alone. That one also checks the pre mode rules on each kind of branch. Each is a workflow of its own because `select-mode` uploads its plan under a name only one job per run can use.

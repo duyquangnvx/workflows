@@ -1,0 +1,14 @@
+{
+  "name": "@fixture/agent-cli-helper",
+  "version": "1.0.0",
+  "description": "A library the CLI depends on, unpublished, with no bin: the CLI check installs it from its tarball and skips checking it.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/duyquangnvx/workflows",
+    "directory": "fixtures/good/agent-cli/packages/helper"
+  },
+  "type": "module",
+  "exports": "./lib/index.js",
+  "files": ["lib"]
+}

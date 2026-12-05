@@ -35,3 +35,7 @@ _Avoid_: beta (the dist-tag it lands on), canary, preview
 **Publishable package**:
 A package in a repo's workspace that is not marked `private`, and so is checked and released.
 _Avoid_: public package (that is about access, not publishing)
+
+**Agent CLI**:
+A Publishable package whose bin is a command-line tool built for agents to call, which reports its own version as JSON on `--version`.
+_Avoid_: CLI package, tool
