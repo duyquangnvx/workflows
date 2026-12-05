@@ -31,33 +31,31 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Each expect line is "<package>: <line of its report section>"; the report must
+          # have a section for exactly the packages named.
           - fixture: fixtures/good/typed-lib
             outcome: success
             expect: |
-              ## @fixture/typed-lib@1.2.0
-              - publint: passed
-              - attw --profile esm-only: passed
+              @fixture/typed-lib@1.2.0: - publint: passed
+              @fixture/typed-lib@1.2.0: - attw --profile esm-only: passed
           - fixture: fixtures/good/independent-pair
             outcome: success
             expect: |
-              ## @fixture/pair-a@2.0.1
-              - publint: passed
-              - attw --profile node16: passed
-              ## @fixture/pair-b@0.3.0
-              - publint: passed
-              - attw --profile esm-only: passed
-            absent: pair-internal
+              @fixture/pair-a@2.0.1: - publint: passed
+              @fixture/pair-a@2.0.1: - attw --profile node16: passed
+              @fixture/pair-b@0.3.0: - publint: passed
+              @fixture/pair-b@0.3.0: - attw --profile esm-only: passed
           - fixture: fixtures/broken/missing-file
             outcome: failure
             expect: |
-              - publint: **failed**
-              pkg.exports["./util"] is ./lib/util.js but the file does not exist.
+              @fixture/missing-file@1.0.0: - publint: **failed**
+              @fixture/missing-file@1.0.0: pkg.exports["./util"] is ./lib/util.js but the file does not exist.
           - fixture: fixtures/broken/wrong-types
             outcome: failure
             expect: |
-              - publint: passed
-              - attw --profile node16: **failed**
-              Import resolved to a CommonJS type declaration file, but an ESM JavaScript file.
+              @fixture/wrong-types@1.0.0: - publint: passed
+              @fixture/wrong-types@1.0.0: - attw --profile node16: **failed**
+              @fixture/wrong-types@1.0.0: Import resolved to a CommonJS type declaration file, but an ESM JavaScript file.
     steps:
       - uses: actions/checkout@v7
         with:
@@ -75,19 +73,24 @@ jobs:
           WANT_OUTCOME: ${{ matrix.outcome }}
           REPORT: ${{ steps.check.outputs.report }}
           EXPECT: ${{ matrix.expect }}
-          ABSENT: ${{ matrix.absent }}
         run: |
           set -euo pipefail
           echo "check-package outcome: $OUTCOME (expected $WANT_OUTCOME)"
           cat "$REPORT"
           status=0
-          [[ "$OUTCOME" == "$WANT_OUTCOME" ]] || { echo "::error::outcome is $OUTCOME, expected $WANT_OUTCOME"; status=1; }
-          while IFS= read -r line; do
-            [[ -z "$line" ]] && continue
-            grep -qF -- "$line" "$REPORT" || { echo "::error::report lacks: $line"; status=1; }
+          fail() { echo "::error::$1"; status=1; }
+
+          [[ "$OUTCOME" == "$WANT_OUTCOME" ]] || fail "outcome is $OUTCOME, expected $WANT_OUTCOME"
+
+          want_pkgs=$(sed -n 's/: .*$//p' <<< "$EXPECT" | sort -u)
+          got_pkgs=$(sed -n 's/^## //p' "$REPORT" | sort -u)
+          [[ "$want_pkgs" == "$got_pkgs" ]] || fail "report covers packages [${got_pkgs//$'\n'/ }], expected [${want_pkgs//$'\n'/ }]"
+
+          while IFS= read -r entry; do
+            [[ -z "$entry" ]] && continue
+            pkg=${entry%%: *}
+            line=${entry#*: }
+            section=$(awk -v head="## $pkg" '$0 == head { on = 1; next } /^## / { on = 0 } on' "$REPORT")
+            grep -qF -- "$line" <<< "$section" || fail "report section $pkg lacks: $line"
           done <<< "$EXPECT"
-          if [[ -n "$ABSENT" ]] && grep -qF -- "$ABSENT" "$REPORT"; then
-            echo "::error::report names $ABSENT, which is private and must be skipped"
-            status=1
-          fi
           exit "$status"
