@@ -13,6 +13,7 @@
   "files": ["bin"],
   "dependencies": {
     "@duyquangnvx/agentcli": "0.18.0",
+    "@fixture/agent-cli-helper": "workspace:^",
     "zod": "^4.0.0"
   }
 }

@@ -1,7 +1,7 @@
 {
   "name": "@fixture/agent-cli-helper",
   "version": "1.0.0",
-  "description": "A library beside the CLI, with no bin, which the CLI check skips.",
+  "description": "A library the CLI depends on, unpublished, with no bin: the CLI check installs it from its tarball and skips checking it.",
   "license": "MIT",
   "repository": {
     "type": "git",

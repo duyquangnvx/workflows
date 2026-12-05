@@ -49,6 +49,7 @@ runs:
       run: |
         set -euo pipefail
         failed=0
+        npm_install=(npm install --no-audit --no-fund --loglevel=error)
 
         fail() {
           local pkg=$1 label=$2 out=$3
@@ -68,35 +69,68 @@ runs:
           printf '%s\n' "$out"
         }
 
-        check_package() {
-          local dir=$1 pkg dest out tgzs tgz files manifest profile repository
-          pkg=$(jq -er 'select(.name != null) | "\(.name)@\(.version)"' "$dir/package.json" 2> /dev/null) || pkg=$dir
-          printf '## %s\n\n' "$pkg" >> "$REPORT"
+        declare -A pkg_of tgz_of pack_error_of
 
+        pack_package() {
+          local dir=$1 dest out tgzs
+          pkg_of[$dir]=$(jq -er 'select(.name != null) | "\(.name)@\(.version)"' "$dir/package.json" 2> /dev/null) || pkg_of[$dir]=$dir
           dest=$(mktemp -d -p "$PACKS")
           if ! out=$(cd "$dir" && pnpm pack --pack-destination "$dest" 2>&1); then
-            fail "$pkg" "pnpm pack" "$out"
+            pack_error_of[$dir]=$out
             return
           fi
           printf '%s\n' "$out"
           tgzs=("$dest"/*.tgz)
           if (( ${#tgzs[@]} != 1 )) || [[ ! -f "${tgzs[0]}" ]]; then
-            fail "$pkg" "pnpm pack" "pnpm pack left no single tarball in $dest"
+            pack_error_of[$dir]="pnpm pack left no single tarball in $dest"
             return
           fi
-          tgz=${tgzs[0]}
+          tgz_of[$dir]=${tgzs[0]}
+        }
 
-          if ! files=$(tar -tzf "$tgz" 2>&1) || ! manifest=$(tar -xOzf "$tgz" package/package.json 2>&1); then
-            fail "$pkg" "reading the tarball" "${manifest:-$files}"
-            return
-          fi
-
+        check_repository() {
+          local pkg=$1 manifest=$2 repository
           repository=$(jq -c '.repository // null' <<< "$manifest")
           if jq -e '.url | type == "string" and . != ""' <<< "$repository" > /dev/null 2>&1; then
             echo "- repository.url: passed" >> "$REPORT"
           else
             fail "$pkg" repository.url "the packed package.json's repository is $repository: npm provenance requires repository.url to name the repository the package is published from, so set \"repository\": {\"type\": \"git\", \"url\": \"<the repository's https URL>\"}"
           fi
+        }
+
+        check_cli() {
+          local pkg=$1 manifest=$2 name
+          if ! jq -e '.bin | . != null and . != {} and . != ""' <<< "$manifest" > /dev/null; then
+            echo "- checkInstall: skipped, the package has no bin" >> "$REPORT"
+            return
+          fi
+          if [[ -n "$cli_install_error" ]]; then
+            fail "$pkg" "npm install of the tarballs" "$cli_install_error"
+            return
+          fi
+          name=$(jq -r .name <<< "$manifest")
+          check "$pkg" checkInstall node "$checker/check-install.mjs" "$installed/node_modules/$name"
+        }
+
+        check_package() {
+          local dir=$1 pkg=${pkg_of[$1]} tgz files manifest profile
+          printf '## %s\n\n' "$pkg" >> "$REPORT"
+          if [[ -n "${pack_error_of[$dir]:-}" ]]; then
+            fail "$pkg" "pnpm pack" "${pack_error_of[$dir]}"
+            return
+          fi
+          tgz=${tgz_of[$dir]}
+
+          if ! files=$(tar -tzf "$tgz" 2>&1) || ! manifest=$(tar -xOzf "$tgz" package/package.json 2>&1); then
+            fail "$pkg" "reading the tarball" "${manifest:-$files}"
+            return
+          fi
+          if ! jq -e . <<< "$manifest" > /dev/null 2>&1; then
+            fail "$pkg" "reading the tarball" "package/package.json is not JSON"
+            return
+          fi
+
+          check_repository "$pkg" "$manifest"
 
           check "$pkg" publint pnpm dlx "$PUBLINT" run "$tgz" --strict
 
@@ -113,36 +147,9 @@ runs:
           fi
 
           if [[ "$CLI" == true ]]; then
-            check_cli "$pkg" "$tgz" "$manifest"
+            check_cli "$pkg" "$manifest"
           fi
         }
-
-        check_cli() {
-          local pkg=$1 tgz=$2 manifest=$3 name installed out
-          if ! jq -e '.bin | . != null and . != {} and . != ""' <<< "$manifest" > /dev/null; then
-            echo "- checkInstall: skipped, the package has no bin" >> "$REPORT"
-            return
-          fi
-          name=$(jq -r .name <<< "$manifest")
-          installed=$(mktemp -d -p "$PACKS")
-          if [[ -f .npmrc ]]; then
-            cp .npmrc "$installed/"
-          fi
-          if ! out=$(npm install --prefix "$installed" --no-audit --no-fund --loglevel=error "$tgz" 2>&1); then
-            fail "$pkg" "npm install of the tarball" "$out"
-            return
-          fi
-          check "$pkg" checkInstall node "$checker/check-install.mjs" "$installed/node_modules/$name"
-        }
-
-        if [[ "$CLI" == true ]]; then
-          checker=$(mktemp -d -p "$PACKS")
-          cp "$CHECK_INSTALL" "$checker/"
-          if ! out=$(npm install --prefix "$checker" --no-audit --no-fund --loglevel=error "$AGENTCLI" 2>&1); then
-            echo "::error title=check-package::could not install $AGENTCLI for the CLI check: $out"
-            exit 1
-          fi
-        fi
 
         if ! listing=$(pnpm -r ls --depth -1 --json); then
           echo "::error title=check-package::pnpm -r ls failed in $PWD"
@@ -157,6 +164,29 @@ runs:
           exit 1
         fi
         mapfile -t dirs <<< "$paths"
+
+        for dir in "${dirs[@]}"; do
+          echo "::group::pnpm pack $dir"
+          pack_package "$dir"
+          echo "::endgroup::"
+        done
+
+        cli_install_error=
+        if [[ "$CLI" == true ]]; then
+          checker=$(mktemp -d -p "$PACKS")
+          cp "$CHECK_INSTALL" "$checker/"
+          if ! out=$("${npm_install[@]}" --prefix "$checker" "$AGENTCLI" 2>&1); then
+            echo "::error title=check-package::could not install $AGENTCLI for the CLI check: $out"
+            exit 1
+          fi
+          installed=$(mktemp -d -p "$PACKS")
+          if [[ -f .npmrc ]]; then
+            cp .npmrc "$installed/"
+          fi
+          if (( ${#tgz_of[@]} > 0 )) && ! out=$("${npm_install[@]}" --prefix "$installed" "${tgz_of[@]}" 2>&1); then
+            cli_install_error=$out
+          fi
+        fi
 
         for dir in "${dirs[@]}"; do
           echo "::group::$dir"
