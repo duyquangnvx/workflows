@@ -67,6 +67,10 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: ./.github/actions/setup
+        with:
+          working-directory: ${{ matrix.fixture }}
+
       - id: check
         continue-on-error: true
         uses: ./.github/actions/check-package

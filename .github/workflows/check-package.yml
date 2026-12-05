@@ -20,15 +20,19 @@ jobs:
           persist-credentials: false
 
       # A reusable workflow's `uses: ./` resolves in the caller's checkout, so fetch this
-      # workflow's own commit to run its action.
+      # workflow's own commit to run its actions.
       - uses: actions/checkout@v7
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
-          path: .check-package
+          path: .workflows
           sparse-checkout: .github/actions
           persist-credentials: false
 
-      - uses: ./.check-package/.github/actions/check-package
+      - uses: ./.workflows/.github/actions/setup
+        with:
+          working-directory: ${{ inputs.working-directory }}
+
+      - uses: ./.workflows/.github/actions/check-package
         with:
           working-directory: ${{ inputs.working-directory }}

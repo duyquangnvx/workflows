@@ -62,6 +62,6 @@ Pin `@v1`. A change that breaks a caller moves to `@v2`.
 The [`self-test`](.github/workflows/self-test.yml) workflow runs on every pull request against the packages under [`fixtures/`](fixtures/):
 
 - `fixtures/good/` must pass, called through the reusable workflow as a consumer calls it.
-- Every fixture also runs through the [action](.github/actions/check-package/action.yml) that holds the workflow's steps, with the expected outcome and the report lines it must contain. A fixture in `fixtures/broken/` must fail with its fault named. A reusable workflow's failure fails its caller's run, so the expected failures run through the action, where `continue-on-error` can catch them.
+- Every fixture also runs through the [setup](.github/actions/setup/action.yml) and [check-package](.github/actions/check-package/action.yml) actions the workflow is made of, with the expected outcome and the report lines it must contain. A fixture in `fixtures/broken/` must fail with its fault named. A reusable workflow's failure fails its caller's run, so the expected failures run through the action, where `continue-on-error` can catch them.
 
 The [`lint`](.github/workflows/lint.yml) workflow runs [`actionlint`](https://github.com/rhysd/actionlint) on every pull request; run it locally before pushing.

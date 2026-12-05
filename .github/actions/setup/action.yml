@@ -1,0 +1,35 @@
+name: setup
+description: >-
+  Sets up the pnpm version a project's packageManager names and Node 24, installs with the
+  frozen lockfile, and runs the project's root build script when it has one.
+
+inputs:
+  working-directory:
+    description: Directory of the pnpm project, relative to the repository root.
+    default: .
+  build:
+    description: Whether to run the root build script.
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - uses: pnpm/action-setup@v6
+      with:
+        package_json_file: ${{ inputs.working-directory }}/package.json
+        cache: true
+        cache_dependency_path: ${{ inputs.working-directory }}/pnpm-lock.yaml
+
+    - uses: actions/setup-node@v7
+      with:
+        node-version: 24
+        package-manager-cache: false
+
+    - shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: pnpm install --frozen-lockfile
+
+    - if: inputs.build == 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: pnpm run --if-present build
