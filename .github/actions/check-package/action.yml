@@ -11,8 +11,8 @@ inputs:
     default: .
   cli:
     description: >-
-      "true" to install each tarball that has a bin with npm and check that the bin starts, with
-      agentcli's checkInstall.
+      "true" to install every packed tarball together with npm and run agentcli's checkInstall on
+      each package that has a bin, so a bin that cannot start once installed fails the check.
     default: "false"
 
 outputs:
@@ -91,21 +91,23 @@ runs:
         check_repository() {
           local pkg=$1 manifest=$2 repository
           repository=$(jq -c '.repository // null' <<< "$manifest")
-          if jq -e '.url | type == "string" and . != ""' <<< "$repository" > /dev/null 2>&1; then
+          if jq -e 'type == "object" and (.url | type == "string" and . != "")' <<< "$repository" > /dev/null; then
             echo "- repository.url: passed" >> "$REPORT"
+          elif jq -e 'type == "string"' <<< "$repository" > /dev/null; then
+            fail "$pkg" repository.url "the packed package.json's repository is the string $repository: write it as an object, \"repository\": {\"type\": \"git\", \"url\": \"https://<host>/<owner>/<repo>\"}, since npm provenance validates repository.url"
           else
-            fail "$pkg" repository.url "the packed package.json's repository is $repository: npm provenance requires repository.url to name the repository the package is published from, so set \"repository\": {\"type\": \"git\", \"url\": \"<the repository's https URL>\"}"
+            fail "$pkg" repository.url "the packed package.json's repository is $repository, with no repository.url: npm provenance requires repository.url to name the repository the package is published from, so set \"repository\": {\"type\": \"git\", \"url\": \"https://<host>/<owner>/<repo>\"}"
           fi
         }
 
         check_cli() {
-          local pkg=$1 manifest=$2 name
+          local pkg=$1 manifest=$2 checker=$3 installed=$4 install_error=$5 name
           if ! jq -e '.bin | . != null and . != {} and . != ""' <<< "$manifest" > /dev/null; then
             echo "- checkInstall: skipped, the package has no bin" >> "$REPORT"
             return
           fi
-          if [[ -n "$cli_install_error" ]]; then
-            fail "$pkg" "npm install of the tarballs" "$cli_install_error"
+          if [[ -n "$install_error" ]]; then
+            fail "$pkg" "npm install of the tarballs" "$install_error"
             return
           fi
           name=$(jq -r .name <<< "$manifest")
@@ -113,7 +115,7 @@ runs:
         }
 
         check_package() {
-          local dir=$1 pkg=${pkg_of[$1]} tgz files manifest profile
+          local dir=$1 checker=$2 installed=$3 install_error=$4 pkg=${pkg_of[$1]} tgz files manifest profile out
           printf '## %s\n\n' "$pkg" >> "$REPORT"
           if [[ -n "${pack_error_of[$dir]:-}" ]]; then
             fail "$pkg" "pnpm pack" "${pack_error_of[$dir]}"
@@ -125,8 +127,8 @@ runs:
             fail "$pkg" "reading the tarball" "${manifest:-$files}"
             return
           fi
-          if ! jq -e . <<< "$manifest" > /dev/null 2>&1; then
-            fail "$pkg" "reading the tarball" "package/package.json is not JSON"
+          if ! out=$(jq -e . <<< "$manifest" 2>&1 > /dev/null); then
+            fail "$pkg" "reading the tarball" "package/package.json is not JSON: $out"
             return
           fi
 
@@ -147,7 +149,7 @@ runs:
           fi
 
           if [[ "$CLI" == true ]]; then
-            check_cli "$pkg" "$manifest"
+            check_cli "$pkg" "$manifest" "$checker" "$installed" "$install_error"
           fi
         }
 
@@ -171,7 +173,7 @@ runs:
           echo "::endgroup::"
         done
 
-        cli_install_error=
+        checker='' installed='' cli_install_error=''
         if [[ "$CLI" == true ]]; then
           checker=$(mktemp -d -p "$PACKS")
           cp "$CHECK_INSTALL" "$checker/"
@@ -190,7 +192,7 @@ runs:
 
         for dir in "${dirs[@]}"; do
           echo "::group::$dir"
-          check_package "$dir"
+          check_package "$dir" "$checker" "$installed" "$cli_install_error"
           echo >> "$REPORT"
           echo "::endgroup::"
         done

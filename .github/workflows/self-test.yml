@@ -84,6 +84,12 @@ jobs:
               @fixture/cli-fails@1.0.0: - checkInstall: **failed**
               @fixture/cli-fails@1.0.0: cli-fails --version exited 1, expected 0.
               @fixture/cli-fails@1.0.0: Cannot find module
+          - fixture: fixtures/broken/string-repository
+            outcome: failure
+            expect: |
+              @fixture/string-repository@1.0.0: - repository.url: **failed**
+              @fixture/string-repository@1.0.0: repository is the string "github:duyquangnvx/workflows": write it as an object
+              @fixture/string-repository@1.0.0: - publint: passed
           - fixture: fixtures/broken/no-repository
             outcome: failure
             expect: |

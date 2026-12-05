@@ -8,9 +8,7 @@ on:
         type: string
         default: .
       cli:
-        description: >-
-          Whether to install each package that has a bin from its tarball and check, with
-          agentcli's checkInstall, that the bin starts and reports its version.
+        description: Turns on the CLI check that the check-package action's cli input describes.
         type: boolean
         default: false
 
