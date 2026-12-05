@@ -1,15 +1,15 @@
 # Agent instructions
 
-Reusable GitHub Actions workflows that check and release npm packages with Changesets, called by the maintainer's other repos. [README.md](README.md) is the single source for what they do and the release conventions.
+Reusable GitHub Actions workflows that check and release npm packages with Changesets, called by the maintainer's other repos, its Consumers. [README.md](README.md) says what they are and holds the release conventions; [docs/](docs/) holds the setup of a new Consumer, each workflow's reference and how to develop this repo.
 
 ## Project status
 
-In use: other repos call these workflows at `@v1`. A change that breaks a caller moves to `@v2`, as the README says.
+In use: other repos call these workflows at `@v1`. A change that breaks a caller workflow moves to `@v2`, as the [README](README.md#start) says.
 
 ## Commands
 
-- `bash scripts/check.sh`: the local gate, needing Docker; CI's `lint` workflow runs the same script, and the README's `## Developing` says what it checks. Its last line is `RESULT: PASS` or `RESULT: FAIL (<failed checks>)`; it must pass before work is done.
-- The behaviour of the workflows and actions is tested only on GitHub, by the `self-test*` workflows on a pull request; see the README's `## Developing`.
+- `bash scripts/check.sh`: the local gate, needing Docker; CI's `lint` workflow runs the same script, and [docs/developing.md](docs/developing.md#the-gate) says what it checks. Its last line is `RESULT: PASS` or `RESULT: FAIL (<failed checks>)`; it must pass before work is done.
+- The behaviour of the workflows and actions is tested only on GitHub, by the `self-test*` workflows on a pull request; see [docs/developing.md](docs/developing.md#self-tests).
 
 ## Coding standards
 
