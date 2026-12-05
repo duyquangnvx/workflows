@@ -13,18 +13,33 @@ stub_key() {
   printf '%s' "$1" | tr -c 'A-Za-z0-9' '_'
 }
 
+# A call whose arguments contain "--input -", or that is "secret set", reads stdin, which joins its key as a checksum.
+# After answering, a call with a .then file replaces the answer named there, as the server's state would change.
 write_stub() {
   cat > "$bin/$1" << 'EOF'
 #!/usr/bin/env bash
 name=$(basename "$0")
-printf '%s %s\n' "$name" "$*" >> "$STUB_DIR/calls.log"
-answer="$STUB_DIR/$name/$(printf '%s' "$*" | tr -c 'A-Za-z0-9' '_')"
+key=$(printf '%s' "$*" | tr -c 'A-Za-z0-9' '_')
+if [[ " $* " == *" --input - "* || "$*" == "secret set "* ]]; then
+  input=$(cat)
+  printf '%s %s <<< %s\n' "$name" "$*" "$input" >> "$STUB_DIR/calls.log"
+  key+="__$(printf '%s' "$input" | cksum | cut -d' ' -f1)"
+else
+  printf '%s %s\n' "$name" "$*" >> "$STUB_DIR/calls.log"
+fi
+answer="$STUB_DIR/$name/$key"
 if [[ ! -f "$answer.code" ]]; then
-  echo "stub $name: no answer for: $*" >&2
+  echo "stub $name: no answer for: $*${input:+ <<< $input}" >&2
   exit 99
 fi
 cat "$answer.out"
 cat "$answer.err" >&2
+if [[ -f "$answer.then" ]]; then
+  target="$STUB_DIR/$name/$(cat "$answer.then")"
+  cp "$answer.then.out" "$target.out"
+  printf 0 > "$target.code"
+  : > "$target.err"
+fi
 exit "$(cat "$answer.code")"
 EOF
   chmod +x "$bin/$1"
@@ -96,14 +111,53 @@ answer() {
   printf '%s' "${4:-}" > "$file.err"
 }
 
+# input_key <args> <input>: the key of a call that reads <input> on stdin.
+input_key() {
+  printf '%s__%s' "$(stub_key "$1")" "$(printf '%s' "$2" | cksum | cut -d' ' -f1)"
+}
+
+# answer_input <command> <args> <input> [exit code] [stderr]: like answer, for a call that reads exactly <input> on stdin.
+answer_input() {
+  local file
+  file="$stubs/$1/$(input_key "$2" "$3")"
+  cat > "$file.out"
+  printf '%s' "${4:-0}" > "$file.code"
+  printf '%s' "${5:-}" > "$file.err"
+}
+
+# then_answer <command> <key> <read args>: once the call with that key answers, the read answers stdin's content.
+then_answer() {
+  local file="$stubs/$1/$2"
+  stub_key "$3" > "$file.then"
+  cat > "$file.then.out"
+}
+
 not_found() {
   answer gh "$1" 1 "gh: Not Found (HTTP 404)" \
     <<< '{"message":"Not Found","documentation_url":"https://docs.github.com/rest","status":"404"}'
 }
 
 run_report() {
-  output=$(cd "$repo" && PATH="$bin:$PATH" STUB_DIR="$stubs" bash "$script" "$@" 2>&1)
+  output=$(cd "$repo" && PATH="$bin:$PATH" STUB_DIR="$stubs" bash "$script" "$@" 2>&1 < /dev/null)
   status=$?
+}
+
+# run_with_stdin <stdin> <args>...: runs the script with <stdin> as its standard input.
+run_with_stdin() {
+  local input=$1
+  shift
+  output=$(cd "$repo" && printf '%s' "$input" | PATH="$bin:$PATH" STUB_DIR="$stubs" bash "$script" "$@" 2>&1)
+  status=$?
+}
+
+expect_no_writes() {
+  local writes
+  writes=$(grep -E -- ' -X |^gh secret set ' "$stubs/calls.log")
+  [[ -z "$writes" ]] || fail "expected no write calls, got: $writes"
+}
+
+expect_call() {
+  grep -qxF -- "$1" "$stubs/calls.log" || fail "expected the call: $1; got: $(cat "$stubs/calls.log")"
 }
 
 fail() {
@@ -340,6 +394,178 @@ expect_exit 1
 expect_no_line ok ""
 expect_no_line unknown ""
 (( $(grep -c '^missing ' <<< "$output") == 6 )) || fail "expected 6 missing steps"
+
+readonly PERMISSIONS_PUT="api -X PUT repos/acme/widget/actions/permissions/workflow --input -"
+
+new_case "--apply lets Actions approve pull requests, keeping the default workflow permissions"
+answer gh "api repos/acme/widget/actions/permissions/workflow" \
+  <<< '{"default_workflow_permissions":"write","can_approve_pull_request_reviews":false}'
+body='{"default_workflow_permissions":"write","can_approve_pull_request_reviews":true}'
+answer_input gh "$PERMISSIONS_PUT" "$body" <<< ''
+then_answer gh "$(input_key "$PERMISSIONS_PUT" "$body")" "api repos/acme/widget/actions/permissions/workflow" <<< "$body"
+run_report --apply
+expect_exit 0
+expect_call "gh $PERMISSIONS_PUT <<< $body"
+expect_line applied "Actions may create and approve pull requests"
+expect_line ok "Actions may create and approve pull requests"
+
+readonly ENVIRONMENT_PUT="api -X PUT repos/acme/widget/environments/release --input -"
+readonly POLICIES="api repos/acme/widget/environments/release/deployment-branch-policies?per_page=100"
+
+policy_post() {
+  printf 'api -X POST repos/acme/widget/environments/release/deployment-branch-policies -f name=%s -f type=branch' "$1"
+}
+
+# answer_policy_post <branch> <names...>: the POST adding <branch> succeeds, after which the policies are <names...>.
+answer_policy_post() {
+  local branch=$1 list="" name
+  shift
+  for name in "$@"; do
+    list+="${list:+,}{\"name\":\"$name\",\"type\":\"branch\"}"
+  done
+  answer gh "$(policy_post "$branch")" <<< "{\"name\":\"$branch\",\"type\":\"branch\"}"
+  then_answer gh "$(stub_key "$(policy_post "$branch")")" "$POLICIES" <<< "{\"total_count\":$#,\"branch_policies\":[$list]}"
+}
+
+new_case "--apply creates the release Environment of a public repo, with you as reviewer and the release branches"
+not_found "api repos/acme/widget/environments/release"
+answer gh "api user" <<< '{"login":"me","id":42}'
+body='{"prevent_self_review":false,"reviewers":[{"type":"User","id":42}],"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}'
+answer_input gh "$ENVIRONMENT_PUT" "$body" <<< '{"name":"release"}'
+then_answer gh "$(input_key "$ENVIRONMENT_PUT" "$body")" "api repos/acme/widget/environments/release" << 'EOF'
+{"name":"release","protection_rules":[{"type":"required_reviewers","prevent_self_review":false,"reviewers":[{"type":"User","reviewer":{"login":"me","id":42}}]},{"type":"branch_policy"}],
+ "deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}
+EOF
+answer gh "$POLICIES" <<< '{"total_count":0,"branch_policies":[]}'
+answer_policy_post main main
+answer_policy_post "release/*" main "release/*"
+answer_policy_post next main "release/*" next
+run_report --apply
+expect_exit 0
+expect_call "gh $ENVIRONMENT_PUT <<< $body"
+expect_call "gh $(policy_post main)"
+expect_call "gh $(policy_post "release/*")"
+expect_call "gh $(policy_post next)"
+expect_line applied "Environment release"
+expect_line ok "Environment release: required reviewer"
+
+new_case "--apply adds only the deployment branch policies an Environment lacks"
+answer gh "$POLICIES" <<< '{"total_count":1,"branch_policies":[{"name":"main","type":"branch"}]}'
+answer_policy_post "release/*" main "release/*"
+answer_policy_post next main "release/*" next
+run_report --apply
+expect_exit 0
+expect_call "gh $(policy_post "release/*")"
+expect_call "gh $(policy_post next)"
+grep -qF -- "$(policy_post main)" "$stubs/calls.log" && fail "expected no POST for main, which exists"
+grep -qF -- "$ENVIRONMENT_PUT" "$stubs/calls.log" && fail "expected no PUT of an Environment that has a reviewer and branch policies"
+expect_line ok "Environment release: required reviewer"
+
+new_case "--apply keeps an Environment's reviewers, self-review rule, wait timer and admin bypass when it limits its branches"
+answer gh "api repos/acme/widget/environments/release" << 'EOF'
+{"name":"release","can_admins_bypass":false,"protection_rules":[{"type":"wait_timer","wait_timer":5},{"type":"required_reviewers","prevent_self_review":true,"reviewers":[{"type":"Team","reviewer":{"slug":"core","id":7}}]}],
+ "deployment_branch_policy":null}
+EOF
+body='{"wait_timer":5,"can_admins_bypass":false,"prevent_self_review":true,"reviewers":[{"type":"Team","id":7}],"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}'
+answer_input gh "$ENVIRONMENT_PUT" "$body" <<< '{"name":"release"}'
+then_answer gh "$(input_key "$ENVIRONMENT_PUT" "$body")" "api repos/acme/widget/environments/release" << 'EOF'
+{"name":"release","protection_rules":[{"type":"required_reviewers","reviewers":[{"type":"Team","reviewer":{"slug":"core","id":7}}]}],
+ "deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}
+EOF
+run_report --apply
+expect_exit 0
+expect_call "gh $ENVIRONMENT_PUT <<< $body"
+expect_line ok "Environment release: required reviewer"
+
+new_case "--apply gives a private repo no Environment"
+answer gh "repo view https://github.com/acme/widget.git --json nameWithOwner,visibility,viewerPermission" \
+  <<< '{"nameWithOwner":"acme/widget","visibility":"PRIVATE","viewerPermission":"ADMIN"}'
+answer npm "trust list @acme/widget --json --force" \
+  <<< '{"type":"github","file":"release.yml","repository":"acme/widget","permissions":["createPackage"]}'
+run_report --apply
+expect_exit 0
+grep -qF environments "$stubs/calls.log" && fail "expected no Environment call, got: $(cat "$stubs/calls.log")"
+expect_line ok "Environment release: not needed in a private repo"
+
+new_case "--apply changes nothing it lacks admin access for"
+answer gh "repo view https://github.com/acme/widget.git --json nameWithOwner,visibility,viewerPermission" \
+  <<< '{"nameWithOwner":"acme/widget","visibility":"PUBLIC","viewerPermission":"WRITE"}'
+not_found "api repos/acme/widget/environments/release"
+run_with_stdin "a-token" --apply
+expect_exit 1
+expect_no_writes
+expect_line skipped "Environment release: needs admin access to acme/widget to change"
+expect_line unknown "Actions may create and approve pull requests: needs admin access"
+expect_line unknown "secret VERSION_PR_TOKEN: needs admin access"
+
+readonly SECRET_SET="secret set VERSION_PR_TOKEN --repo acme/widget"
+
+new_case "--apply saves the token on stdin as VERSION_PR_TOKEN, never showing it"
+not_found "api repos/acme/widget/actions/secrets/VERSION_PR_TOKEN"
+answer_input gh "$SECRET_SET" "s3cret-token" <<< ''
+then_answer gh "$(input_key "$SECRET_SET" "s3cret-token")" "api repos/acme/widget/actions/secrets/VERSION_PR_TOKEN" \
+  <<< '{"name":"VERSION_PR_TOKEN"}'
+run_with_stdin $'s3cret-token\n' --apply
+expect_exit 0
+expect_call "gh $SECRET_SET <<< s3cret-token"
+expect_line applied "secret VERSION_PR_TOKEN"
+expect_line ok "secret VERSION_PR_TOKEN"
+grep -qF s3cret-token <<< "$output" && fail "expected the token nowhere in the output"
+
+new_case "--apply without a token on stdin saves no secret and reports it missing"
+not_found "api repos/acme/widget/actions/secrets/VERSION_PR_TOKEN"
+run_report --apply
+expect_exit 1
+expect_no_writes
+expect_line skipped "secret VERSION_PR_TOKEN: no token on stdin"
+expect_line missing "secret VERSION_PR_TOKEN"
+
+new_case "--apply on a complete setup changes nothing"
+run_with_stdin "another-token" --apply
+expect_exit 0
+expect_no_writes
+expect_no_line applied ""
+
+new_case "--apply makes every GitHub step of an empty public repo, and a second --apply writes nothing"
+answer gh "api repos/acme/widget/actions/permissions/workflow" \
+  <<< '{"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}'
+body='{"default_workflow_permissions":"read","can_approve_pull_request_reviews":true}'
+answer_input gh "$PERMISSIONS_PUT" "$body" <<< ''
+then_answer gh "$(input_key "$PERMISSIONS_PUT" "$body")" "api repos/acme/widget/actions/permissions/workflow" <<< "$body"
+not_found "api repos/acme/widget/environments/release"
+answer gh "api user" <<< '{"login":"me","id":42}'
+body='{"prevent_self_review":false,"reviewers":[{"type":"User","id":42}],"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}'
+answer_input gh "$ENVIRONMENT_PUT" "$body" <<< '{"name":"release"}'
+then_answer gh "$(input_key "$ENVIRONMENT_PUT" "$body")" "api repos/acme/widget/environments/release" << 'EOF'
+{"name":"release","protection_rules":[{"type":"required_reviewers","prevent_self_review":false,"reviewers":[{"type":"User","reviewer":{"login":"me","id":42}}]}],
+ "deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}
+EOF
+answer gh "$POLICIES" <<< '{"total_count":0,"branch_policies":[]}'
+answer_policy_post main main
+answer_policy_post "release/*" main "release/*"
+answer_policy_post next main "release/*" next
+not_found "api repos/acme/widget/actions/secrets/VERSION_PR_TOKEN"
+answer_input gh "$SECRET_SET" "a-token" <<< ''
+then_answer gh "$(input_key "$SECRET_SET" "a-token")" "api repos/acme/widget/actions/secrets/VERSION_PR_TOKEN" \
+  <<< '{"name":"VERSION_PR_TOKEN"}'
+run_with_stdin "a-token" --apply
+expect_exit 0
+(( $(grep -cE -- ' -X |^gh secret set ' "$stubs/calls.log") == 6 )) || fail "expected 6 write calls, got: $(cat "$stubs/calls.log")"
+: > "$stubs/calls.log"
+run_with_stdin "a-token" --apply
+expect_exit 0
+expect_no_writes
+expect_no_line applied ""
+
+new_case "a failed write stops --apply, naming the call"
+answer gh "api repos/acme/widget/actions/permissions/workflow" \
+  <<< '{"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}'
+answer_input gh "$PERMISSIONS_PUT" '{"default_workflow_permissions":"read","can_approve_pull_request_reviews":true}' 1 \
+  "gh: Resource not accessible by integration (HTTP 403)" <<< '{"message":"Resource not accessible by integration","status":"403"}'
+run_report --apply
+expect_exit 2
+expect_text "PUT repos/acme/widget/actions/permissions/workflow failed: gh: Resource not accessible by integration (HTTP 403)"
+expect_text "expected it to let Actions create and approve pull requests"
 
 if (( failures == 0 )); then
   echo "setup-consumer: $case_count cases passed"

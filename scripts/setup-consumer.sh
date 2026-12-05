@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Reports which steps of a Consumer's setup are missing, run from inside the Consumer's checkout. Read-only.
-# See docs/setup.md.
+# Reports which steps of a Consumer's setup are missing, run from inside the Consumer's checkout; with --apply,
+# first makes the missing GitHub settings. See docs/setup.md.
 set -uo pipefail
 
 readonly WORKFLOWS_REPO="duyquangnvx/workflows"
 readonly SETUP_DOC="https://github.com/$WORKFLOWS_REPO/blob/v1/docs/setup.md"
+readonly APPLY_DOC="$SETUP_DOC#apply-the-github-settings"
 readonly DEFAULT_RELEASE_WORKFLOW="release.yml"
 readonly EXIT_MISSING=1
 readonly EXIT_ERROR=2
@@ -80,14 +81,19 @@ permission=""
 trunk=$DEFAULT_TRUNK
 body=""
 failure=""
+apply=false
+token=""
+probing=false
+last_status=""
 
 usage() {
   cat << EOF
-Usage: setup-consumer.sh [--workflow <file>]
+Usage: setup-consumer.sh [--apply] [--workflow <file>]
 
-Reports each step of this Consumer's setup as ok, missing or unknown, changing nothing.
+Reports each step of this Consumer's setup as ok, missing or unknown, changing nothing unless --apply.
 Run it from inside the Consumer's checkout; it reads origin, the GitHub repository and npm.
 
+  --apply            first make the missing GitHub settings, then report
   --workflow <file>  the caller workflow that calls release.yml, in .github/workflows/
                      (default: $DEFAULT_RELEASE_WORKFLOW); its Trusted Publishers must name it
 
@@ -101,8 +107,11 @@ die() {
   exit "$EXIT_ERROR"
 }
 
+# Records the step's status as last_status; prints and counts it unless probing.
 report() {
   local status=$1 text=$2
+  last_status=$status
+  [[ "$probing" == true ]] && return
   case $status in
     missing) missing_count=$((missing_count + 1)) ;;
     unknown) unknown_count=$((unknown_count + 1)) ;;
@@ -122,6 +131,18 @@ api_get() {
   fi
   failure="GET $1 failed: $(stderr_line)"
   return 1
+}
+
+# api_write <method> <path> <expected> [gh api arguments...]: sends the request, stopping the script when it fails.
+api_write() {
+  local method=$1 path=$2 expected=$3
+  shift 3
+  gh api -X "$method" "$path" "$@" > /dev/null 2> "$scratch/stderr" \
+    || die "$method $path failed: $(stderr_line); expected it to $expected"
+}
+
+applied() {
+  printf '%-8s %s\n' applied "$1"
 }
 
 load_repo() {
@@ -175,6 +196,14 @@ check_release_caller() {
   fi
 }
 
+apply_actions_approve_prs() {
+  local current
+  api_get "repos/$repo/actions/permissions/workflow" || die "${failure:-GET repos/$repo/actions/permissions/workflow found nothing}"
+  current=$(json 'JSON.stringify({default_workflow_permissions: d.default_workflow_permissions, can_approve_pull_request_reviews: true})' <<< "$body")
+  api_write PUT "repos/$repo/actions/permissions/workflow" "let Actions create and approve pull requests" --input - <<< "$current"
+  applied "Actions may create and approve pull requests"
+}
+
 check_actions_approve_prs() {
   local step="Actions may create and approve pull requests" value
   if [[ "$permission" != ADMIN ]]; then
@@ -188,7 +217,7 @@ check_actions_approve_prs() {
   value=$(json 'd.can_approve_pull_request_reviews' <<< "$body")
   case $value in
     true) report ok "$step" ;;
-    false) report missing "$step: allow it under Settings > Actions > General ($SETUP_DOC#outside-the-repo)" ;;
+    false) report missing "$step: run this with --apply ($APPLY_DOC)" ;;
     *) report unknown "$step: expected can_approve_pull_request_reviews to be true or false, got '$value'" ;;
   esac
 }
@@ -215,7 +244,7 @@ check_environment() {
   api_get "repos/$repo/environments/$ENVIRONMENT"
   rc=$?
   if (( rc == NOT_FOUND )); then
-    report missing "$step: does not exist; create it with you as required reviewer and deployment branches $listed ($SETUP_DOC#outside-the-repo)"
+    report missing "$step: does not exist; run this with --apply to create it with you as required reviewer and deployment branches $listed ($APPLY_DOC)"
     return
   elif (( rc != 0 )); then
     report unknown "$step: $failure"
@@ -242,8 +271,73 @@ check_environment() {
   if (( ${#problems[@]} == 0 )); then
     report ok "$step: required reviewer, deployment branches $listed"
   else
-    report missing "$step: $(join "; " "${problems[@]}"); see $SETUP_DOC#outside-the-repo"
+    report missing "$step: $(join "; " "${problems[@]}"); run this with --apply ($APPLY_DOC)"
   fi
+}
+
+# Prints the PUT body that gives the Environment on stdin (null when it does not exist) a required reviewer and
+# deployment branch policies, keeping its reviewers, wait timer and admin bypass; reviewer argv[1] joins only when
+# it has none. Prints nothing when the Environment needs no PUT.
+readonly ENVIRONMENT_PROGRAM='
+const text = require("fs").readFileSync(0, "utf8");
+const d = JSON.parse(text);
+const rules = (d && d.protection_rules) || [];
+const reviewerRule = rules.find((r) => r.type === "required_reviewers");
+const reviewers = ((reviewerRule && reviewerRule.reviewers) || []).map((r) => ({ type: r.type, id: r.reviewer.id }));
+const wait = rules.find((r) => r.type === "wait_timer");
+const custom = d && d.deployment_branch_policy && d.deployment_branch_policy.custom_branch_policies;
+if (d && reviewers.length > 0 && custom) process.exit(0);
+const me = process.argv[1];
+if (reviewers.length === 0 && !me) {
+  console.log("needs-reviewer");
+  process.exit(0);
+}
+console.log(JSON.stringify({
+  ...(wait ? { wait_timer: wait.wait_timer } : {}),
+  ...(d && typeof d.can_admins_bypass === "boolean" ? { can_admins_bypass: d.can_admins_bypass } : {}),
+  prevent_self_review: reviewers.length > 0 ? Boolean(reviewerRule.prevent_self_review) : false,
+  reviewers: reviewers.length > 0 ? reviewers : [{ type: "User", id: Number(me) }],
+  deployment_branch_policy: { protected_branches: false, custom_branch_policies: true },
+}));
+'
+
+# Prints the user gh is logged in as, by numeric id.
+viewer_id() {
+  local id
+  api_get user || die "${failure:-GET user found nothing}"
+  id=$(json 'd.id' <<< "$body")
+  [[ "$id" =~ ^[0-9]+$ ]] || die "expected GET user to give a numeric id, got: $body"
+  printf '%s' "$id"
+}
+
+apply_environment() {
+  local step="Environment $ENVIRONMENT" path="repos/$repo/environments/$ENVIRONMENT" current="null" put rc names branch me
+  if [[ "$permission" != ADMIN ]]; then
+    printf '%-8s %s\n' skipped "$step: needs admin access to $repo to change"
+    return
+  fi
+  api_get "$path"
+  rc=$?
+  if (( rc == 0 )); then
+    current=$body
+  elif (( rc != NOT_FOUND )); then
+    die "$failure"
+  fi
+  put=$(node -e "$ENVIRONMENT_PROGRAM" <<< "$current") || die "expected GET $path to give JSON, got: $current"
+  if [[ "$put" == needs-reviewer ]]; then
+    me=$(viewer_id) || exit "$EXIT_ERROR"
+    put=$(node -e "$ENVIRONMENT_PROGRAM" "$me" <<< "$current") || die "expected GET $path to give JSON, got: $current"
+  fi
+  if [[ -n "$put" ]]; then
+    api_write PUT "$path" "make $step with a required reviewer and deployment branch policies" --input - <<< "$put"
+  fi
+  api_get "$path/deployment-branch-policies?per_page=100" || die "${failure:-GET $path/deployment-branch-policies found nothing}"
+  names=$(json '(d.branch_policies || []).filter((p) => (p.type || "branch") === "branch").map((p) => p.name)' <<< "$body")
+  for branch in "$trunk" "${RELEASE_BRANCHES[@]}"; do
+    grep -qxF -- "$branch" <<< "$names" && continue
+    api_write POST "$path/deployment-branch-policies" "allow $branch to deploy to $step" -f "name=$branch" -f type=branch
+  done
+  applied "$step: required reviewer, deployment branches $(join ", " "$trunk" "${RELEASE_BRANCHES[@]}")"
 }
 
 check_version_pr_token() {
@@ -257,10 +351,21 @@ check_version_pr_token() {
   if (( rc == 0 )); then
     report ok "$step"
   elif (( rc == NOT_FOUND )); then
-    report missing "$step: make the token version-pr-token describes and save it as this repository secret ($SETUP_DOC#outside-the-repo)"
+    report missing "$step: make the token version-pr-token describes and pass it on stdin to --apply ($APPLY_DOC)"
   else
     report unknown "$step: $failure"
   fi
+}
+
+apply_version_pr_token() {
+  local step="secret $SECRET"
+  if [[ -z "$token" ]]; then
+    printf '%-8s %s\n' skipped "$step: no token on stdin"
+    return
+  fi
+  printf '%s' "$token" | gh secret set "$SECRET" --repo "$repo" > /dev/null 2> "$scratch/stderr" \
+    || die "gh secret set $SECRET --repo $repo failed: $(stderr_line); expected it to save the token from stdin as $step"
+  applied "$step"
 }
 
 stderr_line() {
@@ -330,9 +435,21 @@ check_publishable_packages() {
   done <<< "$packages"
 }
 
+# apply_if_missing <check> <apply>: runs the check without reporting it, then the apply when the step is missing.
+apply_if_missing() {
+  probing=true
+  "$1"
+  probing=false
+  [[ "$last_status" != missing ]] || "$2"
+}
+
 parse_args() {
   while (( $# > 0 )); do
     case $1 in
+      --apply)
+        apply=true
+        shift
+        ;;
       --workflow)
         (( $# >= 2 )) || die "--workflow expects a file name, such as $DEFAULT_RELEASE_WORKFLOW"
         [[ "$2" =~ ^[A-Za-z0-9._-]+\.ya?ml$ ]] \
@@ -351,6 +468,10 @@ parse_args() {
 
 main() {
   parse_args "$@"
+  if [[ "$apply" == true && ! -t 0 ]]; then
+    token=$(cat)
+    token=${token//[[:space:]]/}
+  fi
   local top
   top=$(git rev-parse --show-toplevel 2> /dev/null) || die "expected to run inside a git checkout of the Consumer"
   cd "$top" || die "cannot enter the checkout at $top"
@@ -359,6 +480,12 @@ main() {
   load_repo
   load_trunk
   echo "Consumer $repo (${visibility,,}), Trunk $trunk, release caller $release_workflow"
+
+  if [[ "$apply" == true ]]; then
+    apply_if_missing check_actions_approve_prs apply_actions_approve_prs
+    apply_if_missing check_environment apply_environment
+    apply_if_missing check_version_pr_token apply_version_pr_token
+  fi
 
   check_check_package_caller
   check_release_caller
