@@ -1,0 +1,12 @@
+{
+  "name": "@fixture/release-b",
+  "version": "0.3.0",
+  "description": "Depends on @fixture/release-a through the workspace, and is not bumped when it is.",
+  "license": "MIT",
+  "type": "module",
+  "exports": "./lib/index.js",
+  "files": ["lib"],
+  "dependencies": {
+    "@fixture/release-a": "workspace:^"
+  }
+}
