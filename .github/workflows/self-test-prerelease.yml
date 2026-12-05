@@ -4,8 +4,6 @@ name: self-test-prerelease
 # artifact name, which only one job per workflow run can use.
 on:
   pull_request:
-  push:
-    branches: [main]
 
 permissions:
   contents: read
