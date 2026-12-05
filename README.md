@@ -82,7 +82,7 @@ The caller grants every permission a job of `release` uses; each job then takes 
 
 | Input | Default | Meaning |
 | --- | --- | --- |
-| `trunk` | `main` | The Trunk. A run on another branch fails. |
+| `trunk` | `main` | The Trunk. A run on another branch fails, and so does one whose `.changeset/config.json` names another `baseBranch`. |
 | `environment` | none | GitHub Environment the publish job runs in, such as `release`. |
 
 | Secret | Meaning |
@@ -123,7 +123,7 @@ The [`self-test`](.github/workflows/self-test.yml) workflow runs on every pull r
 
 - `fixtures/good/` must pass `check-package`, called through the reusable workflow as a consumer calls it.
 - Every fixture also runs through the [setup](.github/actions/setup/action.yml) and [check-package](.github/actions/check-package/action.yml) actions the workflow is made of, with the expected outcome and the report lines it must contain. A fixture in `fixtures/broken/` must fail with its fault named. A reusable workflow's failure fails its caller's run, so the expected failures run through the action, where `continue-on-error` can catch them.
-- `fixtures/release/pair` goes through `release`'s sub-actions against a [Verdaccio](https://verdaccio.org) registry in a service container, never npmjs.org, as a repository of its own whose origin is a throwaway local one. It must publish the bumped package and the unpublished one at their versions, tag both, and then find nothing left to release. The publish action pushes tags through the GitHub API, which would tag this repository, so the self-test pushes them to the throwaway origin itself.
+- `fixtures/release/pair` goes through `release`'s sub-actions against a [Verdaccio](https://verdaccio.org) registry in a service container, never npmjs.org, as a repository of its own whose origin is a throwaway local one. It must publish the bumped package and the unpublished one at their versions, tag both, and then find nothing left to release; a forced rerun of `pack` and `publish` must succeed and publish nothing. The publish action pushes tags through the GitHub API, which would tag this repository, so the self-test pushes them to the throwaway origin itself.
 
 The self-test runs the actions and sub-actions, not `release.yml` itself: its job conditions, permissions, Environment and the `version` sub-action are checked only by `actionlint` and a consumer's first Release.
 
