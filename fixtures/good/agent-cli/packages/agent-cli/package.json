@@ -1,0 +1,18 @@
+{
+  "name": "@fixture/agent-cli",
+  "version": "1.0.0",
+  "description": "An Agent CLI whose bin starts from the tarball, which check-package's CLI check must pass.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/duyquangnvx/workflows",
+    "directory": "fixtures/good/agent-cli/packages/agent-cli"
+  },
+  "type": "module",
+  "bin": { "agent-cli": "bin/agent-cli.js" },
+  "files": ["bin"],
+  "dependencies": {
+    "@duyquangnvx/agentcli": "0.18.0",
+    "zod": "^4.0.0"
+  }
+}

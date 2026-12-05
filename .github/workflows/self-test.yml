@@ -17,15 +17,20 @@ jobs:
     name: passes (${{ matrix.fixture }})
     strategy:
       matrix:
-        fixture:
-          - fixtures/good/typed-lib
-          - fixtures/good/independent-pair
+        include:
+          - fixture: fixtures/good/typed-lib
+            cli: false
+          - fixture: fixtures/good/independent-pair
+            cli: false
+          - fixture: fixtures/good/agent-cli
+            cli: true
     uses: ./.github/workflows/check-package.yml
     with:
       working-directory: ${{ matrix.fixture }}
+      cli: ${{ matrix.cli }}
 
   check-package-reports:
-    name: reports (${{ matrix.fixture }})
+    name: reports (${{ matrix.fixture }}${{ matrix.cli && ', cli' || '' }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -61,6 +66,24 @@ jobs:
               @fixture/pack-fails-bad@1.0.0: - pnpm pack: **failed**
               @fixture/pack-fails-bad@1.0.0: prepack: build output missing
               @fixture/pack-fails-ok@1.0.0: - publint: passed
+          - fixture: fixtures/good/agent-cli
+            cli: true
+            outcome: success
+            expect: |
+              @fixture/agent-cli@1.0.0: - publint: passed
+              @fixture/agent-cli@1.0.0: - checkInstall: passed
+              @fixture/agent-cli-helper@1.0.0: - checkInstall: skipped, the package has no bin
+          - fixture: fixtures/broken/cli-fails
+            outcome: success
+            expect: |
+              @fixture/cli-fails@1.0.0: - publint: passed
+          - fixture: fixtures/broken/cli-fails
+            cli: true
+            outcome: failure
+            expect: |
+              @fixture/cli-fails@1.0.0: - checkInstall: **failed**
+              @fixture/cli-fails@1.0.0: cli-fails --version exited 1, expected 0.
+              @fixture/cli-fails@1.0.0: Cannot find module
           - fixture: fixtures/broken/no-repository
             outcome: failure
             expect: |
@@ -81,6 +104,7 @@ jobs:
         uses: ./.github/actions/check-package
         with:
           working-directory: ${{ matrix.fixture }}
+          cli: ${{ matrix.cli || false }}
 
       - name: Assert outcome and report
         env:

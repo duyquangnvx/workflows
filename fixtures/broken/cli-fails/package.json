@@ -1,0 +1,15 @@
+{
+  "name": "@fixture/cli-fails",
+  "version": "1.0.0",
+  "description": "A CLI whose bin imports lib/answer.js, which files leaves out of the tarball, so it starts from source but not once installed.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/duyquangnvx/workflows",
+    "directory": "fixtures/broken/cli-fails"
+  },
+  "type": "module",
+  "bin": { "cli-fails": "bin/cli-fails.js" },
+  "files": ["bin"],
+  "packageManager": "pnpm@12.14.0"
+}
