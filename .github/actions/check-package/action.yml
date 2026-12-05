@@ -60,37 +60,50 @@ runs:
         set -euo pipefail
         failed=0
 
+        fail() {
+          local pkg=$1 label=$2 out=$3
+          failed=1
+          printf -- '- %s: **failed**\n\n~~~\n%s\n~~~\n\n' "$label" "$out" >> "$REPORT"
+          echo "::error title=check-package::$pkg fails $label; the job summary has the details"
+        }
+
         check() {
           local pkg=$1 label=$2 out
           shift 2
           if out=$("$@" 2>&1); then
             echo "- $label: passed" >> "$REPORT"
           else
-            failed=1
-            printf -- '- %s: **failed**\n\n```\n%s\n```\n\n' "$label" "$out" >> "$REPORT"
-            echo "::error title=check-package::$pkg fails $label; the job summary has the details"
+            fail "$pkg" "$label" "$out"
           fi
           printf '%s\n' "$out"
         }
 
-        mapfile -t dirs < <(pnpm -r ls --depth -1 --json | jq -r '.[] | select(.private != true) | .path')
-        if (( ${#dirs[@]} == 0 )); then
-          echo "::error title=check-package::no publishable package in $PWD: every workspace package is private"
-          exit 1
-        fi
-
-        for dir in "${dirs[@]}"; do
-          dest=$(mktemp -d -p "$PACKS")
-          (cd "$dir" && pnpm pack --pack-destination "$dest" >&2)
-          tgz=$(echo "$dest"/*.tgz)
-          manifest=$(tar -xOzf "$tgz" package/package.json)
-          pkg=$(jq -r '.name + "@" + .version' <<< "$manifest")
-          echo "::group::$pkg"
+        check_package() {
+          local dir=$1 pkg dest out tgzs tgz files manifest profile
+          pkg=$(jq -er 'select(.name != null) | "\(.name)@\(.version)"' "$dir/package.json" 2> /dev/null) || pkg=$dir
           printf '## %s\n\n' "$pkg" >> "$REPORT"
+
+          dest=$(mktemp -d -p "$PACKS")
+          if ! out=$(cd "$dir" && pnpm pack --pack-destination "$dest" 2>&1); then
+            fail "$pkg" "pnpm pack" "$out"
+            return
+          fi
+          printf '%s\n' "$out"
+          tgzs=("$dest"/*.tgz)
+          if (( ${#tgzs[@]} != 1 )) || [[ ! -f "${tgzs[0]}" ]]; then
+            fail "$pkg" "pnpm pack" "pnpm pack left no single tarball in $dest"
+            return
+          fi
+          tgz=${tgzs[0]}
+
+          if ! files=$(tar -tzf "$tgz" 2>&1) || ! manifest=$(tar -xOzf "$tgz" package/package.json 2>&1); then
+            fail "$pkg" "reading the tarball" "${manifest:-$files}"
+            return
+          fi
 
           check "$pkg" publint pnpm dlx "$PUBLINT" run "$tgz" --strict
 
-          if tar -tzf "$tgz" | grep -qE '\.d\.[cm]?ts$'; then
+          if grep -qE '\.d\.[cm]?ts$' <<< "$files"; then
             # ESM-only packages have no CommonJS entry for attw's node16-cjs check to resolve.
             if jq -e '.type == "module" and ((.exports // {}) | [.. | objects | has("require")] | any | not)' <<< "$manifest" > /dev/null; then
               profile=esm-only
@@ -101,6 +114,25 @@ runs:
           else
             echo "- attw: skipped, the tarball has no type declarations" >> "$REPORT"
           fi
+        }
+
+        if ! listing=$(pnpm -r ls --depth -1 --json); then
+          echo "::error title=check-package::pnpm -r ls failed in $PWD"
+          exit 1
+        fi
+        if ! paths=$(jq -r '.[] | select(.private != true) | .path' <<< "$listing"); then
+          echo "::error title=check-package::could not read the package list pnpm -r ls printed in $PWD"
+          exit 1
+        fi
+        if [[ -z "$paths" ]]; then
+          echo "::error title=check-package::no publishable package in $PWD: every workspace package is private"
+          exit 1
+        fi
+        mapfile -t dirs <<< "$paths"
+
+        for dir in "${dirs[@]}"; do
+          echo "::group::$dir"
+          check_package "$dir"
           echo >> "$REPORT"
           echo "::endgroup::"
         done
