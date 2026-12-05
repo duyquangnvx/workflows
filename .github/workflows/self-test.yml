@@ -14,6 +14,7 @@ concurrency:
 
 jobs:
   check-package-passes:
+    name: passes (${{ matrix.fixture }})
     strategy:
       matrix:
         fixture:
@@ -24,6 +25,7 @@ jobs:
       working-directory: ${{ matrix.fixture }}
 
   check-package-reports:
+    name: reports (${{ matrix.fixture }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
