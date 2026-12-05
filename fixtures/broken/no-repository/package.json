@@ -1,0 +1,11 @@
+{
+  "name": "@fixture/no-repository",
+  "version": "1.0.0",
+  "description": "Valid in every way but repository.url, which is empty, as it was in agentcli 0.18.0's first publish.",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "" },
+  "type": "module",
+  "exports": "./lib/index.js",
+  "files": ["lib"],
+  "packageManager": "pnpm@12.14.0"
+}

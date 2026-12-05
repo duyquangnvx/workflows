@@ -3,6 +3,11 @@
   "version": "1.0.0",
   "description": "Its prepack script fails, so pnpm pack fails.",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/duyquangnvx/workflows",
+    "directory": "fixtures/broken/pack-fails/packages/bad"
+  },
   "type": "module",
   "exports": "./lib/index.js",
   "files": ["lib"],
