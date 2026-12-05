@@ -12,6 +12,7 @@ The workflows only compose community tools: pnpm, `publint`, `@arethetypeswrong/
 ## Conventions
 
 - Every user-visible change comes with a Changeset in `.changeset/`, written by whoever makes the change, a person or an agent. A refactor or a test-only change needs none.
+- A Changeset for a breaking change, a `major` bump or a `minor` one below 1.0, says in its text how to upgrade: the generated CHANGELOG has no separate upgrade section, and agents read the CHANGELOG to upgrade.
 - Each package versions on its own. A Release is tagged `<pkg>@X.Y.Z` in a repo with several Publishable packages, and `vX.Y.Z` in a single-package repo.
 - On the Trunk, CI keeps a Version PR open that applies the pending Changesets. Merging it approves the Release; CI then publishes what the registry lacks, so rerunning a failed publish finishes it safely.
 - npmjs.org publishes through npm Trusted Publishing, with provenance on public repos. A public repo also gates the publish job with a GitHub Environment `release` that has a required reviewer.
