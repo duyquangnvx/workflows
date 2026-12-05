@@ -1,0 +1,9 @@
+{
+  "name": "@fixture/pair-a",
+  "version": "2.0.1",
+  "description": "A typed CommonJS package versioned apart from @fixture/pair-b.",
+  "license": "MIT",
+  "main": "./lib/index.js",
+  "types": "./lib/index.d.ts",
+  "files": ["lib"]
+}

@@ -1,0 +1,17 @@
+{
+  "name": "@fixture/pair-b",
+  "version": "0.3.0",
+  "description": "A typed ESM package that depends on @fixture/pair-a through the workspace.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    }
+  },
+  "files": ["lib"],
+  "dependencies": {
+    "@fixture/pair-a": "workspace:^"
+  }
+}

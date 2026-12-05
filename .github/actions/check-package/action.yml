@@ -1,0 +1,108 @@
+name: check-package
+description: >-
+  Installs a pnpm project, runs its build script, packs each publishable package and
+  checks the tarball with publint, and with attw when the tarball has type declarations.
+  Fails naming each package and the check it fails. The reusable workflow
+  .github/workflows/check-package.yml is the public interface; this action holds its steps
+  so the self-test can run them on fixtures that must fail.
+
+inputs:
+  working-directory:
+    description: Directory of the pnpm project, relative to the repository root.
+    default: .
+
+outputs:
+  report:
+    description: Path of the Markdown report naming each package and each check's result.
+    value: ${{ steps.prepare.outputs.report }}
+
+runs:
+  using: composite
+  steps:
+    - id: prepare
+      shell: bash
+      run: |
+        dir="$RUNNER_TEMP/check-package"
+        rm -rf "$dir"
+        mkdir -p "$dir/packs"
+        echo "report=$dir/report.md" >> "$GITHUB_OUTPUT"
+
+    - uses: pnpm/action-setup@v6
+      with:
+        package_json_file: ${{ inputs.working-directory }}/package.json
+        cache: true
+        cache_dependency_path: ${{ inputs.working-directory }}/pnpm-lock.yaml
+
+    - uses: actions/setup-node@v7
+      with:
+        node-version: 24
+        package-manager-cache: false
+
+    - shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: pnpm install --frozen-lockfile
+
+    - shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: pnpm run --if-present build
+
+    - shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        REPORT: ${{ steps.prepare.outputs.report }}
+        PACKS: ${{ runner.temp }}/check-package/packs
+        PUBLINT: publint@0.3.25
+        ATTW: "@arethetypeswrong/cli@0.18.5"
+        NO_COLOR: "1"
+        FORCE_COLOR: "0"
+      run: |
+        set -euo pipefail
+        failed=0
+
+        check() {
+          local pkg=$1 label=$2 out
+          shift 2
+          if out=$("$@" 2>&1); then
+            echo "- $label: passed" >> "$REPORT"
+          else
+            failed=1
+            printf -- '- %s: **failed**\n\n```\n%s\n```\n\n' "$label" "$out" >> "$REPORT"
+            echo "::error title=check-package::$pkg fails $label; the job summary has the details"
+          fi
+          printf '%s\n' "$out"
+        }
+
+        mapfile -t dirs < <(pnpm -r ls --depth -1 --json | jq -r '.[] | select(.private != true) | .path')
+        if (( ${#dirs[@]} == 0 )); then
+          echo "::error title=check-package::no publishable package in $PWD: every workspace package is private"
+          exit 1
+        fi
+
+        for dir in "${dirs[@]}"; do
+          dest=$(mktemp -d -p "$PACKS")
+          (cd "$dir" && pnpm pack --pack-destination "$dest" >&2)
+          tgz=$(echo "$dest"/*.tgz)
+          manifest=$(tar -xOzf "$tgz" package/package.json)
+          pkg=$(jq -r '.name + "@" + .version' <<< "$manifest")
+          echo "::group::$pkg"
+          printf '## %s\n\n' "$pkg" >> "$REPORT"
+
+          check "$pkg" publint pnpm dlx "$PUBLINT" run "$tgz" --strict
+
+          if tar -tzf "$tgz" | grep -qE '\.d\.[cm]?ts$'; then
+            # ESM-only packages have no CommonJS entry for attw's node16-cjs check to resolve.
+            if jq -e '.type == "module" and ((.exports // {}) | [.. | objects | has("require")] | any | not)' <<< "$manifest" > /dev/null; then
+              profile=esm-only
+            else
+              profile=node16
+            fi
+            check "$pkg" "attw --profile $profile" pnpm dlx "$ATTW" "$tgz" --profile "$profile"
+          else
+            echo "- attw: skipped, the tarball has no type declarations" >> "$REPORT"
+          fi
+          echo >> "$REPORT"
+          echo "::endgroup::"
+        done
+
+        cat "$REPORT" >> "$GITHUB_STEP_SUMMARY"
+        exit "$failed"

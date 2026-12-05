@@ -1,0 +1,91 @@
+name: self-test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: self-test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-package-passes:
+    strategy:
+      matrix:
+        fixture:
+          - fixtures/good/typed-lib
+          - fixtures/good/independent-pair
+    uses: ./.github/workflows/check-package.yml
+    with:
+      working-directory: ${{ matrix.fixture }}
+
+  check-package-reports:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - fixture: fixtures/good/typed-lib
+            outcome: success
+            expect: |
+              ## @fixture/typed-lib@1.2.0
+              - publint: passed
+              - attw --profile esm-only: passed
+          - fixture: fixtures/good/independent-pair
+            outcome: success
+            expect: |
+              ## @fixture/pair-a@2.0.1
+              - publint: passed
+              - attw --profile node16: passed
+              ## @fixture/pair-b@0.3.0
+              - publint: passed
+              - attw --profile esm-only: passed
+            absent: pair-internal
+          - fixture: fixtures/broken/missing-file
+            outcome: failure
+            expect: |
+              - publint: **failed**
+              pkg.exports["./util"] is ./lib/util.js but the file does not exist.
+          - fixture: fixtures/broken/wrong-types
+            outcome: failure
+            expect: |
+              - publint: passed
+              - attw --profile node16: **failed**
+              Import resolved to a CommonJS type declaration file, but an ESM JavaScript file.
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - id: check
+        continue-on-error: true
+        uses: ./.github/actions/check-package
+        with:
+          working-directory: ${{ matrix.fixture }}
+
+      - name: Assert outcome and report
+        env:
+          OUTCOME: ${{ steps.check.outcome }}
+          WANT_OUTCOME: ${{ matrix.outcome }}
+          REPORT: ${{ steps.check.outputs.report }}
+          EXPECT: ${{ matrix.expect }}
+          ABSENT: ${{ matrix.absent }}
+        run: |
+          set -euo pipefail
+          echo "check-package outcome: $OUTCOME (expected $WANT_OUTCOME)"
+          cat "$REPORT"
+          status=0
+          [[ "$OUTCOME" == "$WANT_OUTCOME" ]] || { echo "::error::outcome is $OUTCOME, expected $WANT_OUTCOME"; status=1; }
+          while IFS= read -r line; do
+            [[ -z "$line" ]] && continue
+            grep -qF -- "$line" "$REPORT" || { echo "::error::report lacks: $line"; status=1; }
+          done <<< "$EXPECT"
+          if [[ -n "$ABSENT" ]] && grep -qF -- "$ABSENT" "$REPORT"; then
+            echo "::error::report names $ABSENT, which is private and must be skipped"
+            status=1
+          fi
+          exit "$status"
