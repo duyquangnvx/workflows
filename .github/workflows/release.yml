@@ -25,9 +25,13 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    env:
+      pnpm_config_ignore_scripts: "true"
     outputs:
-      kind: ${{ steps.branch.outputs.kind }}
       dist-tag: ${{ steps.branch.outputs.dist-tag }}
+      pack-tarballs: ${{ steps.branch.outputs.pack-tarballs }}
+      publish-script: ${{ steps.branch.outputs.publish-script }}
+      github-releases: ${{ steps.branch.outputs.github-releases }}
       mode: ${{ steps.select-mode.outputs.mode }}
       publish-plan-artifact-id: ${{ steps.select-mode.outputs.publish-plan-artifact-id }}
     steps:
@@ -67,6 +71,8 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+    env:
+      pnpm_config_ignore_scripts: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -93,11 +99,9 @@ jobs:
           commit-message: "chore: version packages"
           pr-title: "chore: version packages"
 
-  # Changesets refuses a custom dist-tag when publishing packed tarballs, so a Line skips
-  # pack and publishes from source with --tag.
   pack:
     needs: select-mode
-    if: needs.select-mode.outputs.mode == 'publish' && needs.select-mode.outputs.kind != 'line'
+    if: needs.select-mode.outputs.mode == 'publish'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -119,16 +123,24 @@ jobs:
       - uses: ./.workflows/.github/actions/setup
 
       - id: pack
+        if: needs.select-mode.outputs.pack-tarballs == 'true'
         uses: changesets/action/pack@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
         with:
           publish-plan-artifact-id: ${{ needs.select-mode.outputs.publish-plan-artifact-id }}
 
+      - if: needs.select-mode.outputs.pack-tarballs != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-build
+          path: |
+            .
+            !**/node_modules/
+          if-no-files-found: error
+          overwrite: true
+
   publish:
     needs: [select-mode, pack]
-    if: >-
-      !cancelled() && needs.select-mode.outputs.mode == 'publish'
-      && (needs.pack.result == 'success'
-        || (needs.select-mode.outputs.kind == 'line' && needs.pack.result == 'skipped'))
+    if: needs.select-mode.outputs.mode == 'publish'
     runs-on: ubuntu-latest
     environment: ${{ inputs.environment }}
     concurrency:
@@ -137,6 +149,8 @@ jobs:
     permissions:
       contents: write
       id-token: write
+    env:
+      pnpm_config_ignore_scripts: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -152,30 +166,31 @@ jobs:
 
       - uses: ./.workflows/.github/actions/setup
         with:
-          build: ${{ needs.select-mode.outputs.kind == 'line' }}
+          build: "false"
 
-      - id: publish
-        uses: changesets/action/publish@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
+      - if: needs.select-mode.outputs.pack-tarballs != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-build
+
+      - uses: changesets/action/publish@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
         with:
           pack-dir-artifact-id: ${{ needs.pack.outputs.pack-dir-artifact-id }}
-          create-github-releases: ${{ needs.select-mode.outputs.kind != 'line' }}
-          script: >-
-            ${{ needs.select-mode.outputs.kind == 'line'
-              && format('pnpm exec changeset publish --tag {0}', needs.select-mode.outputs.dist-tag)
-              || '' }}
+          script: ${{ needs.select-mode.outputs.publish-script }}
+          create-github-releases: ${{ needs.select-mode.outputs.github-releases }}
 
       - uses: ./.workflows/.github/actions/push-tags
         with:
           token: ${{ github.token }}
 
-  # A run whose publish pushed no tags finds nothing left to publish when rerun, so the rerun
-  # pushes them here.
-  tags:
+  repair-tags:
     needs: select-mode
     if: needs.select-mode.outputs.mode == 'none'
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      pnpm_config_ignore_scripts: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

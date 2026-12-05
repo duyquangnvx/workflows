@@ -22,6 +22,19 @@ outputs:
   dist-tag:
     description: The dist-tag a Line publishes to, release-<line>; empty on the Trunk and next.
     value: ${{ steps.classify.outputs.dist-tag }}
+  pack-tarballs:
+    description: >-
+      "true" when the release publishes packed tarballs. "false" on a Line, which publishes its
+      built source with publish-script, because Changesets refuses a custom dist-tag for packed
+      tarballs.
+    value: ${{ steps.classify.outputs.pack-tarballs }}
+  publish-script:
+    description: The command that publishes a Line onto its dist-tag; empty on the Trunk and next.
+    value: ${{ steps.classify.outputs.publish-script }}
+  github-releases:
+    description: >-
+      "false" on a Line, because GitHub marks each new Release the repository's latest.
+    value: ${{ steps.classify.outputs.github-releases }}
 
 runs:
   using: composite
@@ -40,11 +53,17 @@ runs:
         }
 
         dist_tag=
+        pack_tarballs=true
+        publish_script=
+        github_releases=true
         if [[ "$BRANCH" == "$TRUNK" ]]; then
           kind=trunk
         elif [[ "$BRANCH" =~ ^release/(0\.[0-9]+|[1-9][0-9]*)$ ]]; then
           kind=line
           dist_tag="release-${BASH_REMATCH[1]}"
+          pack_tarballs=false
+          publish_script="pnpm exec changeset publish --tag $dist_tag"
+          github_releases=false
         elif [[ "$BRANCH" == next ]]; then
           kind=next
         else
@@ -66,11 +85,14 @@ runs:
           [[ "$pre_mode" == pre && "$pre_tag" == beta ]] \
             || fail "next must be in pre mode with tag beta: run pnpm changeset pre enter beta on next"
         elif [[ "$pre_mode" == pre ]]; then
-          fail "$BRANCH must not be in pre mode: betas run on next"
+          fail "$BRANCH must not be in pre mode: Prereleases run on next"
         fi
 
         echo "$BRANCH releases as $kind${dist_tag:+ onto dist-tag $dist_tag}"
         {
           echo "kind=$kind"
           echo "dist-tag=$dist_tag"
+          echo "pack-tarballs=$pack_tarballs"
+          echo "publish-script=$publish_script"
+          echo "github-releases=$github_releases"
         } >> "$GITHUB_OUTPUT"

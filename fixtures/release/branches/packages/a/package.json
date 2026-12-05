@@ -5,5 +5,9 @@
   "license": "MIT",
   "type": "module",
   "exports": "./lib/index.js",
-  "files": ["lib"]
+  "files": ["lib"],
+  "scripts": {
+    "build": "node build.mjs",
+    "prepublishOnly": "echo 'prepublishOnly ran in the publish job' && exit 1"
+  }
 }

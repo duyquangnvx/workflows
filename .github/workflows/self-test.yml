@@ -31,8 +31,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Each expect line is "<package>: <line of its report section>"; the report must
-          # have a section for exactly the packages named.
           - fixture: fixtures/good/typed-lib
             outcome: success
             expect: |
@@ -63,7 +61,7 @@ jobs:
               @fixture/pack-fails-bad@1.0.0: prepack: build output missing
               @fixture/pack-fails-ok@1.0.0: - publint: passed
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -117,7 +115,7 @@ jobs:
     env:
       FIXTURE: .release-test/pair
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -128,7 +126,7 @@ jobs:
           packages: "@fixture/release-a @fixture/release-b"
 
       - id: mode-pending
-        uses: changesets/action/select-mode@v2.1.2
+        uses: changesets/action/select-mode@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
         with:
           cwd: ${{ env.FIXTURE }}
 
@@ -142,19 +140,21 @@ jobs:
           git push -q origin main
 
       - id: mode-merged
-        uses: changesets/action/select-mode@v2.1.2
+        uses: changesets/action/select-mode@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
         with:
           cwd: ${{ env.FIXTURE }}
 
       - id: pack
-        uses: changesets/action/pack@v2.1.2
+        uses: changesets/action/pack@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
         with:
           cwd: ${{ env.FIXTURE }}
           publish-plan-artifact-id: ${{ steps.mode-merged.outputs.publish-plan-artifact-id }}
 
       # The workflow lets the action push tags through the GitHub API, which here would tag this repository.
       - id: publish
-        uses: changesets/action/publish@v2.1.2
+        uses: changesets/action/publish@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
+        env:
+          pnpm_config_ignore_scripts: "true"
         with:
           cwd: ${{ env.FIXTURE }}
           pack-dir-artifact-id: ${{ steps.pack.outputs.pack-dir-artifact-id }}
@@ -166,7 +166,7 @@ jobs:
           working-directory: ${{ env.FIXTURE }}
 
       - id: mode-released
-        uses: changesets/action/select-mode@v2.1.2
+        uses: changesets/action/select-mode@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
         with:
           cwd: ${{ env.FIXTURE }}
 
@@ -194,23 +194,25 @@ jobs:
           git tag -l | xargs -r git tag -d > /dev/null
 
       - id: mode-rerun
-        uses: changesets/action/select-mode@v2.1.2
+        uses: changesets/action/select-mode@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
         with:
           cwd: ${{ env.FIXTURE }}
 
-      - name: Repair the tag, as the rerun's tags job does
+      - name: Repair the tag, as the rerun's repair-tags job does
         uses: ./.github/actions/push-tags
         with:
           working-directory: ${{ env.FIXTURE }}
 
       - name: Pack again, as a forced rerun does, from a plan made now
         id: pack-rerun
-        uses: changesets/action/pack@v2.1.2
+        uses: changesets/action/pack@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
         with:
           cwd: ${{ env.FIXTURE }}
 
       - id: publish-rerun
-        uses: changesets/action/publish@v2.1.2
+        uses: changesets/action/publish@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
+        env:
+          pnpm_config_ignore_scripts: "true"
         with:
           cwd: ${{ env.FIXTURE }}
           pack-dir-artifact-id: ${{ steps.pack-rerun.outputs.pack-dir-artifact-id }}
