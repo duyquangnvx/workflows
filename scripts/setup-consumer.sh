@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Reports which steps of a Consumer's setup are missing, run from inside the Consumer's checkout; with --apply,
-# first makes the missing GitHub settings. See docs/setup.md.
+# first makes the missing GitHub settings and Trusted Publishers. See docs/setup.md.
 set -uo pipefail
 
 readonly WORKFLOWS_REPO="duyquangnvx/workflows"
 readonly SETUP_DOC="https://github.com/$WORKFLOWS_REPO/blob/v1/docs/setup.md"
-readonly APPLY_DOC="$SETUP_DOC#apply-the-github-settings"
+readonly APPLY_DOC="$SETUP_DOC#apply-the-missing-settings"
 readonly DEFAULT_RELEASE_WORKFLOW="release.yml"
 readonly EXIT_MISSING=1
 readonly EXIT_ERROR=2
@@ -16,8 +16,9 @@ readonly SECRET="VERSION_PR_TOKEN"
 readonly DEFAULT_TRUNK="main"
 readonly RELEASE_BRANCHES=("release/*" "next")
 # npm refuses every command in a project whose devEngines names another package manager, such as pnpm;
-# --force makes that a warning and changes nothing else for npm view and npm trust list.
-readonly NPM_READ_FLAGS=(--json --force)
+# --force makes that a warning and changes nothing else for npm view, npm trust list and npm trust github.
+readonly NPM_FORCE=--force
+readonly NPM_READ_FLAGS=(--json "$NPM_FORCE")
 
 # Evaluates the JavaScript expression in argv[1] over stdin's JSON, bound to d. Prints a string as it is,
 # an array one item per line, nothing for null or undefined, and any other value as JSON.
@@ -85,6 +86,9 @@ apply=false
 token=""
 probing=false
 last_status=""
+packages=""
+never_published=false
+access=""
 
 usage() {
   cat << EOF
@@ -93,7 +97,8 @@ Usage: setup-consumer.sh [--apply] [--workflow <file>]
 Reports each step of this Consumer's setup as ok, missing or unknown, changing nothing unless --apply.
 Run it from inside the Consumer's checkout; it reads origin, the GitHub repository and npm.
 
-  --apply            first make the missing GitHub settings, then report
+  --apply            first make the missing GitHub settings and Trusted Publishers, then report;
+                     a package never published stops it with the commands that publish it
   --workflow <file>  the caller workflow that calls release.yml, in .github/workflows/
                      (default: $DEFAULT_RELEASE_WORKFLOW); its Trusted Publishers must name it
 
@@ -157,10 +162,11 @@ load_repo() {
     || die "expected gh repo view to give owner/name and a visibility, got: $view"
 }
 
-load_trunk() {
+load_changesets_config() {
   [[ -f .changeset/config.json ]] || return 0
   trunk=$(json "typeof d.baseBranch === 'string' && d.baseBranch !== '' ? d.baseBranch : '$DEFAULT_TRUNK'" < .changeset/config.json) \
     || die "expected .changeset/config.json to be JSON"
+  access=$(json 'd.access' < .changeset/config.json)
 }
 
 # Lists the workflow files under .github/workflows that call the given reusable workflow of this repo.
@@ -380,22 +386,29 @@ npm_error_summary() {
   json 'd.error && d.error.summary' <<< "$1" 2> /dev/null || tr '\n' ' ' <<< "$1"
 }
 
+# Prints the Trusted Publisher every Publishable package needs, as the report names it.
+wanted_publisher() {
+  if [[ "$visibility" == PUBLIC ]]; then
+    printf '%s' "$repo, $release_workflow, Environment $ENVIRONMENT"
+  else
+    printf '%s' "$repo, $release_workflow, no Environment"
+  fi
+}
+
 check_package_publisher() {
   local name=$1 path=$2 out environment="" want verdict found
+  never_published=false
   if ! out=$(npm view "$name" name "${NPM_READ_FLAGS[@]}" 2> /dev/null); then
     if [[ $(npm_error_code "$out") == E404 ]]; then
-      report missing "$name: never published, so it cannot take a Trusted Publisher; publish its first version by hand from $path, then add one ($SETUP_DOC#outside-the-repo)"
+      never_published=true
+      report missing "$name: never published, so it cannot take a Trusted Publisher; publish its first version by hand from $path, then run this with --apply ($APPLY_DOC)"
     else
       report unknown "$name: npm view failed: $(npm_error_summary "$out")"
     fi
     return
   fi
-  if [[ "$visibility" == PUBLIC ]]; then
-    environment=$ENVIRONMENT
-    want="$repo, $release_workflow, Environment $ENVIRONMENT"
-  else
-    want="$repo, $release_workflow, no Environment"
-  fi
+  [[ "$visibility" != PUBLIC ]] || environment=$ENVIRONMENT
+  want=$(wanted_publisher)
   if ! out=$(npm trust list "$name" "${NPM_READ_FLAGS[@]}" 2> /dev/null); then
     case $(npm_error_code "$out") in
       E401) report unknown "$name: Trusted Publisher unknown: needs npm login; run npm login, then this again" ;;
@@ -412,18 +425,87 @@ check_package_publisher() {
     report ok "$name: Trusted Publisher $want"
   else
     found=${verdict#missing$'\t'}
-    report missing "$name: no Trusted Publisher for $want${found:+ (found: $found)}; add it on npmjs.com ($SETUP_DOC#outside-the-repo)"
+    report missing "$name: no Trusted Publisher for $want${found:+ (found: $found)}; run this with --apply ($APPLY_DOC)"
   fi
 }
 
-check_publishable_packages() {
-  local listing packages name path
+# Sets packages to each Publishable package's name, a tab and its directory, one per line. Returns 1 with failure set
+# when pnpm cannot list them.
+load_packages() {
+  local listing
   if ! listing=$(pnpm -r ls --depth -1 --json 2> "$scratch/stderr"); then
-    report unknown "Publishable packages: pnpm -r ls failed: $(stderr_line)"
-    return
+    failure="pnpm -r ls failed: $(stderr_line)"
+    return 1
   fi
-  if ! packages=$(json 'd.filter((p) => !p.private).map((p) => p.name + "\t" + (require("path").relative(process.cwd(), p.path).split(require("path").sep).join("/") || "the repository root"))' <<< "$listing" 2> "$scratch/stderr"); then
-    report unknown "Publishable packages: pnpm -r ls: $(stderr_line)"
+  packages=$(json 'd.filter((p) => !p.private).map((p) => p.name + "\t" + (require("path").relative(process.cwd(), p.path).split(require("path").sep).join("/") || "the repository root"))' <<< "$listing" 2> "$scratch/stderr") \
+    || { failure="pnpm -r ls: $(stderr_line)"; return 1; }
+}
+
+# True when stdout is a terminal and one can be read, so npm can ask for a one-time password: npm asks only when its
+# stdin and stdout are both terminals.
+in_terminal() {
+  [[ -t 1 ]] && { : < /dev/tty; } 2> /dev/null
+}
+
+apply_package_publisher() {
+  local name=$1 args=(trust github "$1" --file "$release_workflow" --repo "$repo") out reason
+  [[ "$visibility" != PUBLIC ]] || args+=(--env "$ENVIRONMENT")
+  args+=(--allow-publish --yes)
+  if in_terminal; then
+    npm "${args[@]}" "$NPM_FORCE" < /dev/tty \
+      || die "npm ${args[*]} failed, as npm says above; expected it to add the Trusted Publisher $(wanted_publisher)"
+  elif ! out=$(npm "${args[@]}" "${NPM_READ_FLAGS[@]}" 2> /dev/null < /dev/null); then
+    case $(npm_error_code "$out") in
+      E401) reason="needs npm login; run npm login, then this again" ;;
+      EOTP) reason="needs an npm one-time password, which npm asks for only in a terminal; run this with --apply yourself, in a terminal" ;;
+      *) reason="$(npm_error_summary "$out"); expected it to add the Trusted Publisher $(wanted_publisher)" ;;
+    esac
+    die "npm ${args[*]} failed: $reason"
+  fi
+  applied "$name: Trusted Publisher $(wanted_publisher)"
+}
+
+# Prints the commands that publish a package's first version from directory argv[1], as the Release's publish job
+# would: built by the root build script, and public when the Changesets config says so.
+first_publish_commands() {
+  local path=$1 publish="pnpm publish"
+  [[ "$access" != public ]] || publish+=" --access public"
+  [[ "$path" == "the repository root" ]] || publish="cd $path && $publish"
+  printf '  %s\n' "npm login" "pnpm install && pnpm run --if-present build" "$publish"
+}
+
+# Adds the Trusted Publisher each published package lacks; then stops the script when a package was never published,
+# printing the commands that publish it.
+apply_package_publishers() {
+  local name path unpublished=()
+  load_packages || return 0
+  [[ -n "$packages" ]] || return 0
+  while IFS=$'\t' read -r name path; do
+    probing=true
+    check_package_publisher "$name" "$path"
+    probing=false
+    [[ "$last_status" == missing ]] || continue
+    if [[ "$never_published" == true ]]; then
+      unpublished+=("$name"$'\t'"$path")
+    else
+      apply_package_publisher "$name"
+    fi
+  done <<< "$packages"
+  (( ${#unpublished[@]} > 0 )) || return 0
+  for name in "${unpublished[@]}"; do
+    path=${name#*$'\t'}
+    name=${name%%$'\t'*}
+    printf '%-8s %s\n' stopped "$name: never published, so it cannot take a Trusted Publisher. Publish its first version yourself, from the Trunk, logged in to npm:"
+    first_publish_commands "$path"
+  done
+  echo "then run this again with --apply to add the Trusted Publisher ($APPLY_DOC)."
+  exit "$EXIT_MISSING"
+}
+
+check_publishable_packages() {
+  local name path
+  if ! load_packages; then
+    report unknown "Publishable packages: $failure"
     return
   fi
   if [[ -z "$packages" ]]; then
@@ -478,13 +560,14 @@ main() {
   scratch=$(mktemp -d)
   trap 'rm -rf "$scratch"' EXIT
   load_repo
-  load_trunk
+  load_changesets_config
   echo "Consumer $repo (${visibility,,}), Trunk $trunk, release caller $release_workflow"
 
   if [[ "$apply" == true ]]; then
     apply_if_missing check_actions_approve_prs apply_actions_approve_prs
     apply_if_missing check_environment apply_environment
     apply_if_missing check_version_pr_token apply_version_pr_token
+    apply_package_publishers
   fi
 
   check_check_package_caller

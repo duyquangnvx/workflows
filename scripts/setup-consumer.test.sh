@@ -152,7 +152,7 @@ run_with_stdin() {
 
 expect_no_writes() {
   local writes
-  writes=$(grep -E -- ' -X |^gh secret set ' "$stubs/calls.log")
+  writes=$(grep -E -- ' -X |^gh secret set |^npm trust github ' "$stubs/calls.log")
   [[ -z "$writes" ]] || fail "expected no write calls, got: $writes"
 }
 
@@ -312,11 +312,12 @@ expect_line missing "packages/widget"
 expect_no_line ok "root"
 expect_no_line missing "root"
 
-new_case "a published package without Trusted Publishers is missing one"
+new_case "a published package without Trusted Publishers is missing one, which only --apply adds"
 answer npm "trust list @acme/widget --json --force" <<< ''
 run_report
 expect_exit 1
-expect_line missing "@acme/widget: no Trusted Publisher for acme/widget, release.yml, Environment release"
+expect_line missing "@acme/widget: no Trusted Publisher for acme/widget, release.yml, Environment release; run this with --apply"
+expect_no_writes
 
 new_case "Trusted Publishers naming another repo, workflow, Environment or only stage publish do not count"
 answer npm "trust list @acme/widget --json --force" << 'EOF'
@@ -566,6 +567,68 @@ run_report --apply
 expect_exit 2
 expect_text "PUT repos/acme/widget/actions/permissions/workflow failed: gh: Resource not accessible by integration (HTTP 403)"
 expect_text "expected it to let Actions create and approve pull requests"
+
+readonly TRUST_LIST="trust list @acme/widget --json --force"
+readonly PUBLIC_TRUST="trust github @acme/widget --file release.yml --repo acme/widget --env release --allow-publish --yes --json --force"
+readonly PRIVATE_TRUST="trust github @acme/widget --file release.yml --repo acme/widget --allow-publish --yes --json --force"
+
+new_case "--apply adds a public repo's Trusted Publisher with the Environment release, and a second --apply adds none"
+answer npm "$TRUST_LIST" <<< ''
+answer npm "$PUBLIC_TRUST" <<< '{"type":"github","file":"release.yml","repository":"acme/widget","environment":"release","permissions":["createPackage"]}'
+then_answer npm "$(stub_key "$PUBLIC_TRUST")" "$TRUST_LIST" \
+  <<< '{"type":"github","id":"b1","file":"release.yml","repository":"acme/widget","environment":"release","permissions":["createPackage"]}'
+run_report --apply
+expect_exit 0
+expect_call "npm $PUBLIC_TRUST"
+expect_line applied "@acme/widget: Trusted Publisher acme/widget, release.yml, Environment release"
+expect_line ok "@acme/widget: Trusted Publisher acme/widget, release.yml, Environment release"
+: > "$stubs/calls.log"
+run_report --apply
+expect_exit 0
+expect_no_writes
+expect_no_line applied ""
+
+new_case "--apply adds a private repo's Trusted Publisher without an Environment"
+answer gh "repo view https://github.com/acme/widget.git --json nameWithOwner,visibility,viewerPermission" \
+  <<< '{"nameWithOwner":"acme/widget","visibility":"PRIVATE","viewerPermission":"ADMIN"}'
+answer npm "$TRUST_LIST" <<< ''
+answer npm "$PRIVATE_TRUST" <<< '{"type":"github","file":"release.yml","repository":"acme/widget","permissions":["createPackage"]}'
+then_answer npm "$(stub_key "$PRIVATE_TRUST")" "$TRUST_LIST" \
+  <<< '{"type":"github","id":"b1","file":"release.yml","repository":"acme/widget","permissions":["createPackage"]}'
+run_report --apply
+expect_exit 0
+expect_call "npm $PRIVATE_TRUST"
+expect_line ok "@acme/widget: Trusted Publisher acme/widget, release.yml, no Environment"
+
+new_case "--apply stops at a never-published package with its first-publish commands, adding it no Trusted Publisher"
+mkdir "$repo/.changeset"
+echo '{"baseBranch":"main","access":"public"}' > "$repo/.changeset/config.json"
+npm_error E404 "Not Found" | answer npm "view @acme/widget name --json --force" 1
+run_report --apply
+expect_exit 1
+grep -qF "npm trust github" "$stubs/calls.log" && fail "expected no npm trust github call, got: $(cat "$stubs/calls.log")"
+expect_line stopped "@acme/widget: never published"
+expect_text "npm login"
+expect_text "pnpm install && pnpm run --if-present build"
+expect_text "cd packages/widget && pnpm publish --access public"
+expect_text "then run this again with --apply"
+expect_no_line ok ""
+
+new_case "--apply without an npm login stops at the Trusted Publisher it cannot add"
+answer npm "$TRUST_LIST" <<< ''
+npm_error E401 "401 Unauthorized - POST https://registry.npmjs.org/-/package/@acme%2fwidget/trust" \
+  | answer npm "$PUBLIC_TRUST" 1
+run_report --apply
+expect_exit 2
+expect_text "npm ${PUBLIC_TRUST% --json --force} failed: needs npm login; run npm login, then this again"
+
+new_case "--apply outside a terminal stops when npm wants a one-time password, asking you to run it in one"
+answer npm "$TRUST_LIST" <<< ''
+npm_error EOTP "This operation requires a one-time password from your authenticator." \
+  | answer npm "$PUBLIC_TRUST" 1
+run_report --apply
+expect_exit 2
+expect_text "needs an npm one-time password, which npm asks for only in a terminal; run this with --apply yourself, in a terminal"
 
 if (( failures == 0 )); then
   echo "setup-consumer: $case_count cases passed"
