@@ -131,7 +131,7 @@ The project uses pnpm 11.1.3 or later. `pnpm publish` does Trusted Publishing it
 
 1. Add the caller workflow for `check-package` above.
 2. Add Changesets: `pnpm add -Dw @changesets/cli@^3`, then `pnpm changeset init`. In `.changeset/config.json`, set `"access": "public"` for public scoped packages.
-3. Keep registry mappings, such as `@scope:registry=`, in the project's `.npmrc`, not in `publishConfig.registry`: with pnpm, Changesets asks the `.npmrc` registry whether a version is already published. Keep tokens out of the project's `.npmrc`, which pnpm reads no environment variables in.
+3. Keep registry mappings, such as `@scope:registry=`, in the project's `.npmrc`: with pnpm, Changesets asks the `.npmrc` registry whether a version is already published. A `publishConfig.registry` may stay only when it names that same registry (npmjs.org when the `.npmrc` maps none), as an Agent CLI's does because agentcli builds its Setup Line from it. Keep tokens out of the project's `.npmrc`, which pnpm reads no environment variables in.
 4. In the repository's settings, under Actions > General, allow GitHub Actions to create and approve pull requests.
 5. Add the caller workflow for `release` above. In a public repo, create the GitHub Environment `release` with yourself as required reviewer, allow the Trunk, `release/*` and `next` as its deployment branches, and pass `environment: release`. GitHub rejects a publish job from a branch the Environment does not allow, so a Line or a Prerelease would fail to publish. GitHub Free gives a private repo no Environments, so there the Version PR merge is the only gate.
 6. On npmjs.com, add a Trusted Publisher to each package, under its Settings:
