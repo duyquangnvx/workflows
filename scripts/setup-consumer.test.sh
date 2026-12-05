@@ -13,8 +13,6 @@ stub_key() {
   printf '%s' "$1" | tr -c 'A-Za-z0-9' '_'
 }
 
-# A call whose arguments contain "--input -", or that is "secret set", reads stdin, which joins its key as a checksum.
-# After answering, a call with a .then file replaces the answer named there, as the server's state would change.
 write_stub() {
   cat > "$bin/$1" << 'EOF'
 #!/usr/bin/env bash
@@ -45,7 +43,6 @@ EOF
   chmod +x "$bin/$1"
 }
 
-# Starts a case: a Consumer checkout of acme/widget whose setup is complete, as a public repo.
 new_case() {
   current=$1
   local dir="$work/case$((++case_count))"
@@ -70,8 +67,7 @@ jobs:
   release:
     uses: duyquangnvx/workflows/.github/workflows/release.yml@v1
 EOF
-  answer gh "repo view https://github.com/acme/widget.git --json nameWithOwner,visibility,viewerPermission" \
-    <<< '{"nameWithOwner":"acme/widget","visibility":"PUBLIC","viewerPermission":"ADMIN"}'
+  answer_repo_view PUBLIC ADMIN
   answer gh "api repos/acme/widget/actions/permissions/workflow" \
     <<< '{"default_workflow_permissions":"read","can_approve_pull_request_reviews":true}'
   answer gh "api repos/acme/widget/environments/release" << 'EOF'
@@ -88,12 +84,13 @@ EOF
 [{"name":"root","path":"$native","private":true},
  {"name":"@acme/widget","version":"1.0.0","path":"$native/packages/widget","private":false}]
 EOF
+  answer npm "config get @acme:registry --force" <<< 'undefined'
+  answer npm "config get registry --force" <<< 'https://registry.npmjs.org/'
   answer npm "$PUBLISHER_FIELD" <<< $'[\n  "github"\n]'
   answer npm "$ATTESTATIONS_FIELD" <<< "[\"$ATTESTATIONS_URL\"]"
   provenance https://github.com/acme/widget .github/workflows/release.yml | answer curl "$ATTESTATIONS_GET"
 }
 
-# answer <command> <args> [exit code] [stderr]: the stub prints stdin's content when called with exactly <args>.
 answer() {
   local file
   file="$stubs/$1/$(stub_key "$2")"
@@ -109,19 +106,16 @@ readonly ATTESTATIONS_GET="-fsS $ATTESTATIONS_URL"
 readonly PUBLIC_TRUST="npm trust github @acme/widget --file release.yml --repo acme/widget --env release --allow-publish --yes --force"
 readonly PRIVATE_TRUST="npm trust github @acme/widget --file release.yml --repo acme/widget --allow-publish --yes --force"
 
-# provenance <repository URL> <workflow path>: the registry's attestations of a version published from that workflow.
 provenance() {
   local statement
   statement=$(printf '{"_type":"https://in-toto.io/Statement/v1","predicateType":"https://slsa.dev/provenance/v1","predicate":{"buildDefinition":{"externalParameters":{"workflow":{"ref":"refs/heads/main","repository":"%s","path":"%s"}}}}}' "$1" "$2" | base64 | tr -d '\n')
   printf '{"attestations":[{"predicateType":"https://github.com/npm/attestation/tree/main/specs/publish/v0.1","bundle":{"dsseEnvelope":{"payload":"e30="}}},{"predicateType":"https://slsa.dev/provenance/v1","bundle":{"dsseEnvelope":{"payload":"%s"}}}]}\n' "$statement"
 }
 
-# input_key <args> <input>: the key of a call that reads <input> on stdin.
 input_key() {
   printf '%s__%s' "$(stub_key "$1")" "$(printf '%s' "$2" | cksum | cut -d' ' -f1)"
 }
 
-# answer_input <command> <args> <input> [exit code] [stderr]: like answer, for a call that reads exactly <input> on stdin.
 answer_input() {
   local file
   file="$stubs/$1/$(input_key "$2" "$3")"
@@ -130,11 +124,16 @@ answer_input() {
   printf '%s' "${5:-}" > "$file.err"
 }
 
-# then_answer <command> <key> <read args>: once the call with that key answers, the read answers stdin's content.
 then_answer() {
   local file="$stubs/$1/$2"
   stub_key "$3" > "$file.then"
   cat > "$file.then.out"
+}
+
+readonly REPO_VIEW="repo view https://github.com/acme/widget.git --json nameWithOwner,visibility,viewerPermission"
+
+answer_repo_view() {
+  answer gh "$REPO_VIEW" <<< "{\"nameWithOwner\":\"acme/widget\",\"visibility\":\"$1\",\"viewerPermission\":\"$2\"}"
 }
 
 not_found() {
@@ -147,7 +146,6 @@ run_report() {
   status=$?
 }
 
-# run_with_stdin <stdin> <args>...: runs the script with <stdin> as its standard input.
 run_with_stdin() {
   local input=$1
   shift
@@ -178,7 +176,6 @@ expect_exit() {
   (( status == $1 )) || fail "expected exit $1, got $status"
 }
 
-# expect_line <status> <text>: a report line has that status and contains the text.
 expect_line() {
   grep -E "^$1 " <<< "$output" | grep -qF -- "$2" || fail "expected a '$1' line containing: $2"
 }
@@ -270,8 +267,7 @@ expect_line missing "no deployment branch policy for develop"
 expect_no_line missing "for main"
 
 new_case "a private repo is not asked for an Environment, and its package's Trusted Publishing needs no provenance"
-answer gh "repo view https://github.com/acme/widget.git --json nameWithOwner,visibility,viewerPermission" \
-  <<< '{"nameWithOwner":"acme/widget","visibility":"PRIVATE","viewerPermission":"ADMIN"}'
+answer_repo_view PRIVATE ADMIN
 rm "$stubs/gh/$(stub_key "api repos/acme/widget/environments/release").code"
 rm "$stubs/npm/$(stub_key "$ATTESTATIONS_FIELD").code"
 run_report
@@ -286,8 +282,7 @@ expect_exit 1
 expect_line missing "secret VERSION_PR_TOKEN"
 
 new_case "settings only an admin can read are unknown to anyone else"
-answer gh "repo view https://github.com/acme/widget.git --json nameWithOwner,visibility,viewerPermission" \
-  <<< '{"nameWithOwner":"acme/widget","visibility":"PUBLIC","viewerPermission":"WRITE"}'
+answer_repo_view PUBLIC WRITE
 rm "$stubs/gh/$(stub_key "api repos/acme/widget/actions/permissions/workflow").code"
 rm "$stubs/gh/$(stub_key "api repos/acme/widget/actions/secrets/VERSION_PR_TOKEN").code"
 run_report
@@ -296,7 +291,7 @@ expect_line unknown "Actions may create and approve pull requests: needs admin a
 expect_line unknown "secret VERSION_PR_TOKEN: needs admin access"
 
 new_case "an origin that is not a GitHub repository gh can read stops the report"
-answer gh "repo view https://github.com/acme/widget.git --json nameWithOwner,visibility,viewerPermission" 1 \
+answer gh "$REPO_VIEW" 1 \
   "GraphQL: Could not resolve to a Repository with the name 'acme/widget'." <<< ''
 run_report
 expect_exit 2
@@ -344,6 +339,27 @@ run_report
 expect_exit 3
 expect_line unknown "@acme/widget: Trusted Publisher unknown: GET $ATTESTATIONS_URL failed: curl: (22)"
 
+new_case "an answer npm view gives that is not JSON leaves the Trusted Publisher unknown"
+answer npm "$PUBLISHER_FIELD" <<< 'Unexpected maintenance page'
+run_report
+expect_exit 3
+expect_line unknown "@acme/widget: Trusted Publisher unknown: expected JSON, got: Unexpected maintenance page"
+
+new_case "a package whose scope maps to a registry other than npmjs.org needs no Trusted Publisher"
+answer npm "config get @acme:registry --force" <<< 'https://gitlab.example.com/api/v4/packages/npm/'
+rm "$stubs/npm/$(stub_key "$PUBLISHER_FIELD").code"
+run_report
+expect_exit 0
+expect_line n/a "@acme/widget: Trusted Publisher not applicable: https://gitlab.example.com/api/v4/packages/npm/ is not npmjs.org"
+
+new_case "a package whose publishConfig names a registry other than npmjs.org needs no Trusted Publisher"
+mkdir -p "$repo/packages/widget"
+echo '{"name":"@acme/widget","publishConfig":{"registry":"https://npm.example.com/"}}' > "$repo/packages/widget/package.json"
+rm "$stubs/npm/$(stub_key "$PUBLISHER_FIELD").code"
+run_report
+expect_exit 0
+expect_line n/a "@acme/widget: Trusted Publisher not applicable: https://npm.example.com/ is not npmjs.org"
+
 new_case "a workspace pnpm cannot list leaves its packages unknown"
 answer pnpm "-r ls --depth -1 --json" 1 "ERR_PNPM_NO_PKG_MANIFEST No package.json found" <<< ''
 run_report
@@ -352,7 +368,7 @@ expect_line unknown "Publishable packages: pnpm -r ls failed: ERR_PNPM_NO_PKG_MA
 
 new_case "the report only reads"
 run_report
-if grep -vE '^(gh repo view [^ ]+ --json [a-zA-Z,]+|gh api [^ ]+|npm view [^ ]+ [a-zA-Z_.]+ --json --force|curl -fsS [^ ]+|pnpm -r ls --depth -1 --json)$' "$stubs/calls.log" | grep -q .; then
+if grep -vE '^(gh repo view [^ ]+ --json [a-zA-Z,]+|gh api [^ ]+|npm config get [^ ]+ --force|npm view [^ ]+ [a-zA-Z_.]+ --json --force|curl -fsS [^ ]+|pnpm -r ls --depth -1 --json)$' "$stubs/calls.log" | grep -q .; then
   fail "expected only reads, got: $(cat "$stubs/calls.log")"
 fi
 
@@ -390,7 +406,6 @@ policy_post() {
   printf 'api -X POST repos/acme/widget/environments/release/deployment-branch-policies -f name=%s -f type=branch' "$1"
 }
 
-# answer_policy_post <branch> <names...>: the POST adding <branch> succeeds, after which the policies are <names...>.
 answer_policy_post() {
   local branch=$1 list="" name
   shift
@@ -401,7 +416,7 @@ answer_policy_post() {
   then_answer gh "$(stub_key "$(policy_post "$branch")")" "$POLICIES" <<< "{\"total_count\":$#,\"branch_policies\":[$list]}"
 }
 
-new_case "--apply creates the release Environment of a public repo, with you as reviewer and the release branches"
+new_case "--apply creates the release Environment of a public repo, with you as reviewer and the Trunk, Line and Prerelease branches"
 not_found "api repos/acme/widget/environments/release"
 answer gh "api user" <<< '{"login":"me","id":42}'
 body='{"prevent_self_review":false,"reviewers":[{"type":"User","id":42}],"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}'
@@ -452,16 +467,14 @@ expect_call "gh $ENVIRONMENT_PUT <<< $body"
 expect_line ok "Environment release: required reviewer"
 
 new_case "--apply gives a private repo no Environment"
-answer gh "repo view https://github.com/acme/widget.git --json nameWithOwner,visibility,viewerPermission" \
-  <<< '{"nameWithOwner":"acme/widget","visibility":"PRIVATE","viewerPermission":"ADMIN"}'
+answer_repo_view PRIVATE ADMIN
 run_report --apply
 expect_exit 0
 grep -qF environments "$stubs/calls.log" && fail "expected no Environment call, got: $(cat "$stubs/calls.log")"
 expect_line ok "Environment release: not needed in a private repo"
 
 new_case "--apply changes nothing it lacks admin access for"
-answer gh "repo view https://github.com/acme/widget.git --json nameWithOwner,visibility,viewerPermission" \
-  <<< '{"nameWithOwner":"acme/widget","visibility":"PUBLIC","viewerPermission":"WRITE"}'
+answer_repo_view PUBLIC WRITE
 not_found "api repos/acme/widget/environments/release"
 run_with_stdin "a-token" --apply
 expect_exit 1
@@ -547,8 +560,7 @@ expect_text "  $PUBLIC_TRUST"
 grep -qF "npm trust" "$stubs/calls.log" && fail "expected no npm trust call, got: $(cat "$stubs/calls.log")"
 
 new_case "--apply prints the line that adds a private repo's Trusted Publisher without an Environment"
-answer gh "repo view https://github.com/acme/widget.git --json nameWithOwner,visibility,viewerPermission" \
-  <<< '{"nameWithOwner":"acme/widget","visibility":"PRIVATE","viewerPermission":"ADMIN"}'
+answer_repo_view PRIVATE ADMIN
 answer npm "$PUBLISHER_FIELD" <<< ''
 run_report --apply
 expect_exit 1

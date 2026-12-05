@@ -10,25 +10,28 @@ readonly DEFAULT_RELEASE_WORKFLOW="release.yml"
 readonly EXIT_MISSING=1
 readonly EXIT_ERROR=2
 readonly EXIT_UNKNOWN=3
-readonly NOT_FOUND=4
+
+readonly GET_NOT_FOUND=4
+readonly PER_PAGE=100
+readonly EXCERPT_LENGTH=300
 readonly ENVIRONMENT="release"
 readonly SECRET="VERSION_PR_TOKEN"
 readonly DEFAULT_TRUNK="main"
-readonly RELEASE_BRANCHES=("release/*" "next")
+readonly LINE_AND_PRERELEASE_BRANCHES=("release/*" "next")
+readonly NPMJS_HOST="registry.npmjs.org"
+readonly REPOSITORY_ROOT="."
 # npm refuses every command in a project whose devEngines names another package manager, such as pnpm;
-# --force makes that a warning and changes nothing else for npm view and npm trust github.
+# --force makes that a warning and changes nothing else for npm config get, npm view and npm trust github.
 readonly NPM_FORCE=--force
 readonly NPM_READ_FLAGS=(--json "$NPM_FORCE")
 
-# Evaluates the JavaScript expression in argv[1] over stdin's JSON, bound to d. Prints a string as it is,
-# an array one item per line, nothing for null or undefined, and any other value as JSON.
 readonly JSON_PROGRAM='
 const text = require("fs").readFileSync(0, "utf8");
 let d;
 try {
   d = JSON.parse(text);
 } catch (error) {
-  console.error("expected JSON, got: " + text.slice(0, 300));
+  console.error("expected JSON, got: " + text.slice(0, '"$EXCERPT_LENGTH"'));
   process.exit(1);
 }
 const value = new Function("d", "return (" + process.argv[1] + ")")(d);
@@ -50,7 +53,7 @@ let attestations;
 try {
   attestations = JSON.parse(text).attestations || [];
 } catch (error) {
-  fail("expected JSON attestations, got: " + text.slice(0, 300));
+  fail("expected JSON attestations, got: " + text.slice(0, '"$EXCERPT_LENGTH"'));
 }
 const slsa = attestations.find((a) => a.predicateType === "https://slsa.dev/provenance/v1");
 if (!slsa) fail("expected a SLSA provenance attestation, found: " + attestations.map((a) => a.predicateType).join(", "));
@@ -67,219 +70,7 @@ if (!workflow || typeof workflow.repository !== "string" || typeof workflow.path
 console.log(workflow.repository.replace(/^https:\/\/github\.com\//, "") + " " + workflow.path);
 '
 
-missing_count=0
-unknown_count=0
-release_workflow=$DEFAULT_RELEASE_WORKFLOW
-scratch=""
-repo=""
-visibility=""
-permission=""
-trunk=$DEFAULT_TRUNK
-body=""
-failure=""
-apply=false
-token=""
-probing=false
-last_status=""
-packages=""
-never_published=false
-access=""
-
-usage() {
-  cat << EOF
-Usage: setup-consumer.sh [--apply] [--workflow <file>]
-
-Reports each step of this Consumer's setup as ok, missing or unknown, changing nothing unless --apply.
-Run it from inside the Consumer's checkout; it reads origin, the GitHub repository and npm.
-
-  --apply            first make the missing GitHub settings, then report; a package never
-                     published stops it with the commands that publish it
-  --workflow <file>  the caller workflow that calls release.yml, in .github/workflows/
-                     (default: $DEFAULT_RELEASE_WORKFLOW); its Trusted Publishers must name it
-
-Exit status: 0 when every step is ok, $EXIT_MISSING while a step is missing,
-$EXIT_UNKNOWN when none is missing but some could not be read, $EXIT_ERROR when it cannot run, such as on a usage error or without origin.
-EOF
-}
-
-die() {
-  echo "setup-consumer: $1" >&2
-  exit "$EXIT_ERROR"
-}
-
-# Records the step's status as last_status; prints and counts it unless probing.
-report() {
-  local status=$1 text=$2
-  last_status=$status
-  [[ "$probing" == true ]] && return
-  case $status in
-    missing) missing_count=$((missing_count + 1)) ;;
-    unknown) unknown_count=$((unknown_count + 1)) ;;
-  esac
-  printf '%-8s %s\n' "$status" "$text"
-}
-
-json() {
-  node -e "$JSON_PROGRAM" "$1"
-}
-
-# Sets body to the response of GET <path>. Returns NOT_FOUND on a 404, and 1 with failure set on any other error.
-api_get() {
-  body=$(gh api "$1" 2> "$scratch/stderr") && return 0
-  if [[ $(json 'd.status' <<< "$body" 2> /dev/null) == 404 ]]; then
-    return "$NOT_FOUND"
-  fi
-  failure="GET $1 failed: $(stderr_line)"
-  return 1
-}
-
-# api_write <method> <path> <expected> [gh api arguments...]: sends the request, stopping the script when it fails.
-api_write() {
-  local method=$1 path=$2 expected=$3
-  shift 3
-  gh api -X "$method" "$path" "$@" > /dev/null 2> "$scratch/stderr" \
-    || die "$method $path failed: $(stderr_line); expected it to $expected"
-}
-
-applied() {
-  printf '%-8s %s\n' applied "$1"
-}
-
-load_repo() {
-  local origin view
-  origin=$(git remote get-url origin 2> /dev/null) || die "expected a remote named origin, the Consumer's GitHub repository"
-  view=$(gh repo view "$origin" --json nameWithOwner,visibility,viewerPermission 2> "$scratch/stderr") \
-    || die "expected origin ($origin) to be a GitHub repository gh can read: $(stderr_line)"
-  repo=$(json 'd.nameWithOwner' <<< "$view")
-  visibility=$(json 'd.visibility' <<< "$view")
-  permission=$(json 'd.viewerPermission' <<< "$view")
-  [[ "$repo" =~ ^[^/]+/[^/]+$ && "$visibility" =~ ^(PUBLIC|PRIVATE|INTERNAL)$ ]] \
-    || die "expected gh repo view to give owner/name and a visibility, got: $view"
-}
-
-load_changesets_config() {
-  [[ -f .changeset/config.json ]] || return 0
-  trunk=$(json "typeof d.baseBranch === 'string' && d.baseBranch !== '' ? d.baseBranch : '$DEFAULT_TRUNK'" < .changeset/config.json) \
-    || die "expected .changeset/config.json to be JSON"
-  access=$(json 'd.access' < .changeset/config.json)
-}
-
-# Lists the workflow files under .github/workflows that call the given reusable workflow of this repo.
-callers_of() {
-  local workflow=$1 file
-  for file in .github/workflows/*.yml .github/workflows/*.yaml; do
-    [[ -f "$file" ]] || continue
-    if grep -qE "uses:[[:space:]]*[\"']?$WORKFLOWS_REPO/\.github/workflows/${workflow//./\\.}@" "$file"; then
-      echo "$file"
-    fi
-  done
-}
-
-check_check_package_caller() {
-  local callers
-  callers=$(callers_of check-package.yml)
-  if [[ -n "$callers" ]]; then
-    report ok "check-package caller: ${callers//$'\n'/, }"
-  else
-    report missing "check-package caller: no workflow in .github/workflows calls $WORKFLOWS_REPO/.github/workflows/check-package.yml; add it ($SETUP_DOC#2-check-packages-on-pull-requests)"
-  fi
-}
-
-check_release_caller() {
-  local file=".github/workflows/$release_workflow" callers
-  callers=$(callers_of release.yml)
-  if grep -qxF "$file" <<< "$callers"; then
-    report ok "release caller: $file"
-  elif [[ -n "$callers" ]]; then
-    report missing "release caller: $file does not call $WORKFLOWS_REPO/.github/workflows/release.yml, but ${callers//$'\n'/, } does; pass --workflow ${callers##*/} if that is the release caller"
-  else
-    report missing "release caller: $file does not call $WORKFLOWS_REPO/.github/workflows/release.yml; add it ($SETUP_DOC#5-release-on-push)"
-  fi
-}
-
-apply_actions_approve_prs() {
-  local current
-  api_get "repos/$repo/actions/permissions/workflow" || die "${failure:-GET repos/$repo/actions/permissions/workflow found nothing}"
-  current=$(json 'JSON.stringify({default_workflow_permissions: d.default_workflow_permissions, can_approve_pull_request_reviews: true})' <<< "$body")
-  api_write PUT "repos/$repo/actions/permissions/workflow" "let Actions create and approve pull requests" --input - <<< "$current"
-  applied "Actions may create and approve pull requests"
-}
-
-check_actions_approve_prs() {
-  local step="Actions may create and approve pull requests" value
-  if [[ "$permission" != ADMIN ]]; then
-    report unknown "$step: needs admin access to $repo to read"
-    return
-  fi
-  if ! api_get "repos/$repo/actions/permissions/workflow"; then
-    report unknown "$step: ${failure:-not readable}"
-    return
-  fi
-  value=$(json 'd.can_approve_pull_request_reviews' <<< "$body")
-  case $value in
-    true) report ok "$step" ;;
-    false) report missing "$step: run this with --apply ($APPLY_DOC)" ;;
-    *) report unknown "$step: expected can_approve_pull_request_reviews to be true or false, got '$value'" ;;
-  esac
-}
-
-# join <separator> <item>...: prints the items with the separator between them.
-join() {
-  local separator=$1 result=$2
-  shift 2
-  local item
-  for item in "$@"; do
-    result+="$separator$item"
-  done
-  printf '%s' "$result"
-}
-
-check_environment() {
-  local step="Environment $ENVIRONMENT" branches=("$trunk" "${RELEASE_BRANCHES[@]}") problems=() absent=()
-  local reviewers policy names branch rc listed
-  if [[ "$visibility" != PUBLIC ]]; then
-    report ok "$step: not needed in a ${visibility,,} repo"
-    return
-  fi
-  listed=$(join ", " "${branches[@]}")
-  api_get "repos/$repo/environments/$ENVIRONMENT"
-  rc=$?
-  if (( rc == NOT_FOUND )); then
-    report missing "$step: does not exist; run this with --apply to create it with you as required reviewer and deployment branches $listed ($APPLY_DOC)"
-    return
-  elif (( rc != 0 )); then
-    report unknown "$step: $failure"
-    return
-  fi
-  reviewers=$(json '(d.protection_rules || []).filter((r) => r.type === "required_reviewers" && (r.reviewers || []).length > 0).length' <<< "$body")
-  (( reviewers > 0 )) || problems+=("no required reviewer")
-  policy=$(json 'd.deployment_branch_policy == null ? "all" : d.deployment_branch_policy.custom_branch_policies ? "custom" : "protected"' <<< "$body")
-  case $policy in
-    all) problems+=("allows every branch, not only $listed") ;;
-    protected) problems+=("allows protected branches, not the branch policies $listed") ;;
-    custom)
-      if ! api_get "repos/$repo/environments/$ENVIRONMENT/deployment-branch-policies?per_page=100"; then
-        report unknown "$step: ${failure:-its deployment branch policies are not readable}"
-        return
-      fi
-      names=$(json '(d.branch_policies || []).filter((p) => (p.type || "branch") === "branch").map((p) => p.name)' <<< "$body")
-      for branch in "${branches[@]}"; do
-        grep -qxF -- "$branch" <<< "$names" || absent+=("$branch")
-      done
-      (( ${#absent[@]} == 0 )) || problems+=("no deployment branch policy for $(join ", " "${absent[@]}")")
-      ;;
-  esac
-  if (( ${#problems[@]} == 0 )); then
-    report ok "$step: required reviewer, deployment branches $listed"
-  else
-    report missing "$step: $(join "; " "${problems[@]}"); run this with --apply ($APPLY_DOC)"
-  fi
-}
-
-# Prints the PUT body that gives the Environment on stdin (null when it does not exist) a required reviewer and
-# deployment branch policies, keeping its reviewers, wait timer and admin bypass; reviewer argv[1] joins only when
-# it has none. Prints nothing when the Environment needs no PUT.
-readonly ENVIRONMENT_PROGRAM='
+readonly ENVIRONMENT_PUT_PROGRAM='
 const text = require("fs").readFileSync(0, "utf8");
 const d = JSON.parse(text);
 const rules = (d && d.protection_rules) || [];
@@ -302,75 +93,288 @@ console.log(JSON.stringify({
 }));
 '
 
-# Prints the user gh is logged in as, by numeric id.
+missing_count=0
+unknown_count=0
+release_workflow=$DEFAULT_RELEASE_WORKFLOW
+scratch=""
+repo=""
+visibility=""
+permission=""
+trunk=$DEFAULT_TRUNK
+apply=false
+token=""
+access=""
+
+usage() {
+  cat << EOF
+Usage: setup-consumer.sh [--apply] [--workflow <file>]
+
+Reports each step of this Consumer's setup as ok, missing, unknown or n/a, changing nothing unless --apply.
+Run it from inside the Consumer's checkout; it reads origin, the GitHub repository and npm.
+
+  --apply            first make the missing GitHub settings, then report; a package never
+                     published stops it with the commands that publish it
+  --workflow <file>  the caller workflow that calls release.yml, in .github/workflows/
+                     (default: $DEFAULT_RELEASE_WORKFLOW); its Trusted Publishers must name it
+
+Exit status: 0 when every step is ok or n/a, $EXIT_MISSING while a step is missing,
+$EXIT_UNKNOWN when none is missing but some could not be read, $EXIT_ERROR when it cannot run, such as on a usage error or without origin.
+EOF
+}
+
+die() {
+  echo "setup-consumer: $1" >&2
+  exit "$EXIT_ERROR"
+}
+
+report() {
+  local status=$1 text=$2
+  printf '%-8s %s\n' "$status" "$text"
+  case $status in
+    missing)
+      missing_count=$((missing_count + 1))
+      return "$EXIT_MISSING"
+      ;;
+    unknown)
+      unknown_count=$((unknown_count + 1))
+      return "$EXIT_UNKNOWN"
+      ;;
+  esac
+}
+
+applied() {
+  printf '%-8s %s\n' applied "$1"
+}
+
+skipped() {
+  printf '%-8s %s\n' skipped "$1"
+}
+
+json() {
+  node -e "$JSON_PROGRAM" "$1"
+}
+
+stderr_line() {
+  tr '\n' ' ' < "$scratch/stderr"
+}
+
+api_get() {
+  local response
+  if response=$(gh api "$1" 2> "$scratch/stderr"); then
+    printf '%s' "$response"
+    return 0
+  fi
+  [[ $(json 'd.status' <<< "$response" 2> /dev/null) != 404 ]] || return "$GET_NOT_FOUND"
+  printf '%s' "GET $1 failed: $(stderr_line)"
+  return 1
+}
+
+api_write() {
+  local method=$1 path=$2 expected=$3
+  shift 3
+  gh api -X "$method" "$path" "$@" > /dev/null 2> "$scratch/stderr" \
+    || die "$method $path failed: $(stderr_line); expected it to $expected"
+}
+
+require_admin() {
+  local step=$1 verb=$2
+  [[ "$permission" != ADMIN ]] || return 0
+  if [[ "$verb" == read ]]; then
+    report unknown "$step: needs admin access to $repo to read"
+  else
+    skipped "$step: needs admin access to $repo to change"
+    return 1
+  fi
+}
+
+branch_policy_names() {
+  json '(d.branch_policies || []).filter((p) => (p.type || "branch") === "branch").map((p) => p.name)'
+}
+
+join() {
+  local separator=$1 result=$2
+  shift 2
+  local item
+  for item in "$@"; do
+    result+="$separator$item"
+  done
+  printf '%s' "$result"
+}
+
+load_repo() {
+  local origin view
+  origin=$(git remote get-url origin 2> /dev/null) || die "expected a remote named origin, the Consumer's GitHub repository"
+  view=$(gh repo view "$origin" --json nameWithOwner,visibility,viewerPermission 2> "$scratch/stderr") \
+    || die "expected origin ($origin) to be a GitHub repository gh can read: $(stderr_line)"
+  repo=$(json 'd.nameWithOwner' <<< "$view")
+  visibility=$(json 'd.visibility' <<< "$view")
+  permission=$(json 'd.viewerPermission' <<< "$view")
+  [[ "$repo" =~ ^[^/]+/[^/]+$ && "$visibility" =~ ^(PUBLIC|PRIVATE|INTERNAL)$ ]] \
+    || die "expected gh repo view to give owner/name and a visibility, got: $view"
+}
+
+load_changesets_config() {
+  [[ -f .changeset/config.json ]] || return 0
+  trunk=$(json "typeof d.baseBranch === 'string' && d.baseBranch !== '' ? d.baseBranch : '$DEFAULT_TRUNK'" < .changeset/config.json) \
+    || die "expected .changeset/config.json to be JSON"
+  access=$(json 'd.access' < .changeset/config.json)
+}
+
+workflows_calling() {
+  local workflow=$1 file
+  for file in .github/workflows/*.yml .github/workflows/*.yaml; do
+    [[ -f "$file" ]] || continue
+    if grep -qE "uses:[[:space:]]*[\"']?$WORKFLOWS_REPO/\.github/workflows/${workflow//./\\.}@" "$file"; then
+      echo "$file"
+    fi
+  done
+}
+
+check_check_package_caller() {
+  local callers
+  callers=$(workflows_calling check-package.yml)
+  if [[ -n "$callers" ]]; then
+    report ok "check-package caller: ${callers//$'\n'/, }"
+  else
+    report missing "check-package caller: no workflow in .github/workflows calls $WORKFLOWS_REPO/.github/workflows/check-package.yml; add it ($SETUP_DOC#2-check-packages-on-pull-requests)"
+  fi
+}
+
+check_release_caller() {
+  local file=".github/workflows/$release_workflow" callers
+  callers=$(workflows_calling release.yml)
+  if grep -qxF "$file" <<< "$callers"; then
+    report ok "release caller: $file"
+  elif [[ -n "$callers" ]]; then
+    report missing "release caller: $file does not call $WORKFLOWS_REPO/.github/workflows/release.yml, but ${callers//$'\n'/, } does; pass --workflow ${callers##*/} if that is the release caller"
+  else
+    report missing "release caller: $file does not call $WORKFLOWS_REPO/.github/workflows/release.yml; add it ($SETUP_DOC#5-release-on-push)"
+  fi
+}
+
+check_actions_approve_prs() {
+  local step="Actions may create and approve pull requests" permissions value
+  require_admin "$step" read || return
+  if ! permissions=$(api_get "repos/$repo/actions/permissions/workflow"); then
+    report unknown "$step: ${permissions:-not readable}"
+    return
+  fi
+  value=$(json 'd.can_approve_pull_request_reviews' <<< "$permissions")
+  case $value in
+    true) report ok "$step" ;;
+    false) report missing "$step: run this with --apply ($APPLY_DOC)" ;;
+    *) report unknown "$step: expected can_approve_pull_request_reviews to be true or false, got '$value'" ;;
+  esac
+}
+
+apply_actions_approve_prs() {
+  local path="repos/$repo/actions/permissions/workflow" permissions put
+  permissions=$(api_get "$path") || die "${permissions:-GET $path found nothing}"
+  put=$(json 'JSON.stringify({default_workflow_permissions: d.default_workflow_permissions, can_approve_pull_request_reviews: true})' <<< "$permissions")
+  api_write PUT "$path" "let Actions create and approve pull requests" --input - <<< "$put"
+  applied "Actions may create and approve pull requests"
+}
+
+check_environment() {
+  local step="Environment $ENVIRONMENT" branches=("$trunk" "${LINE_AND_PRERELEASE_BRANCHES[@]}") problems=() absent=()
+  local environment policies reviewers policy names branch rc listed
+  if [[ "$visibility" != PUBLIC ]]; then
+    report ok "$step: not needed in a ${visibility,,} repo"
+    return
+  fi
+  listed=$(join ", " "${branches[@]}")
+  environment=$(api_get "repos/$repo/environments/$ENVIRONMENT")
+  rc=$?
+  if (( rc == GET_NOT_FOUND )); then
+    report missing "$step: does not exist; run this with --apply to create it with you as required reviewer and deployment branches $listed ($APPLY_DOC)"
+    return
+  elif (( rc != 0 )); then
+    report unknown "$step: $environment"
+    return
+  fi
+  reviewers=$(json '(d.protection_rules || []).filter((r) => r.type === "required_reviewers" && (r.reviewers || []).length > 0).length' <<< "$environment")
+  (( reviewers > 0 )) || problems+=("no required reviewer")
+  policy=$(json 'd.deployment_branch_policy == null ? "all" : d.deployment_branch_policy.custom_branch_policies ? "custom" : "protected"' <<< "$environment")
+  case $policy in
+    all) problems+=("allows every branch, not only $listed") ;;
+    protected) problems+=("allows protected branches, not the branch policies $listed") ;;
+    custom)
+      if ! policies=$(api_get "repos/$repo/environments/$ENVIRONMENT/deployment-branch-policies?per_page=$PER_PAGE"); then
+        report unknown "$step: ${policies:-its deployment branch policies are not readable}"
+        return
+      fi
+      names=$(branch_policy_names <<< "$policies")
+      for branch in "${branches[@]}"; do
+        grep -qxF -- "$branch" <<< "$names" || absent+=("$branch")
+      done
+      (( ${#absent[@]} == 0 )) || problems+=("no deployment branch policy for $(join ", " "${absent[@]}")")
+      ;;
+  esac
+  if (( ${#problems[@]} == 0 )); then
+    report ok "$step: required reviewer, deployment branches $listed"
+  else
+    report missing "$step: $(join "; " "${problems[@]}"); run this with --apply ($APPLY_DOC)"
+  fi
+}
+
 viewer_id() {
-  local id
-  api_get user || die "${failure:-GET user found nothing}"
-  id=$(json 'd.id' <<< "$body")
-  [[ "$id" =~ ^[0-9]+$ ]] || die "expected GET user to give a numeric id, got: $body"
+  local viewer id
+  viewer=$(api_get user) || die "${viewer:-GET user found nothing}"
+  id=$(json 'd.id' <<< "$viewer")
+  [[ "$id" =~ ^[0-9]+$ ]] || die "expected GET user to give a numeric id, got: $viewer"
   printf '%s' "$id"
 }
 
 apply_environment() {
-  local step="Environment $ENVIRONMENT" path="repos/$repo/environments/$ENVIRONMENT" current="null" put rc names branch me
-  if [[ "$permission" != ADMIN ]]; then
-    printf '%-8s %s\n' skipped "$step: needs admin access to $repo to change"
-    return
-  fi
-  api_get "$path"
+  local step="Environment $ENVIRONMENT" path="repos/$repo/environments/$ENVIRONMENT" current="null" response put rc names branch me
+  require_admin "$step" change || return
+  response=$(api_get "$path")
   rc=$?
   if (( rc == 0 )); then
-    current=$body
-  elif (( rc != NOT_FOUND )); then
-    die "$failure"
+    current=$response
+  elif (( rc != GET_NOT_FOUND )); then
+    die "$response"
   fi
-  put=$(node -e "$ENVIRONMENT_PROGRAM" <<< "$current") || die "expected GET $path to give JSON, got: $current"
+  put=$(node -e "$ENVIRONMENT_PUT_PROGRAM" <<< "$current") || die "expected GET $path to give JSON, got: $current"
   if [[ "$put" == needs-reviewer ]]; then
     me=$(viewer_id) || exit "$EXIT_ERROR"
-    put=$(node -e "$ENVIRONMENT_PROGRAM" "$me" <<< "$current") || die "expected GET $path to give JSON, got: $current"
+    put=$(node -e "$ENVIRONMENT_PUT_PROGRAM" "$me" <<< "$current") || die "expected GET $path to give JSON, got: $current"
   fi
   if [[ -n "$put" ]]; then
     api_write PUT "$path" "make $step with a required reviewer and deployment branch policies" --input - <<< "$put"
   fi
-  api_get "$path/deployment-branch-policies?per_page=100" || die "${failure:-GET $path/deployment-branch-policies found nothing}"
-  names=$(json '(d.branch_policies || []).filter((p) => (p.type || "branch") === "branch").map((p) => p.name)' <<< "$body")
-  for branch in "$trunk" "${RELEASE_BRANCHES[@]}"; do
+  response=$(api_get "$path/deployment-branch-policies?per_page=$PER_PAGE") || die "${response:-GET $path/deployment-branch-policies found nothing}"
+  names=$(branch_policy_names <<< "$response")
+  for branch in "$trunk" "${LINE_AND_PRERELEASE_BRANCHES[@]}"; do
     grep -qxF -- "$branch" <<< "$names" && continue
     api_write POST "$path/deployment-branch-policies" "allow $branch to deploy to $step" -f "name=$branch" -f type=branch
   done
-  applied "$step: required reviewer, deployment branches $(join ", " "$trunk" "${RELEASE_BRANCHES[@]}")"
+  applied "$step: required reviewer, deployment branches $(join ", " "$trunk" "${LINE_AND_PRERELEASE_BRANCHES[@]}")"
 }
 
 check_version_pr_token() {
-  local step="secret $SECRET" rc
-  if [[ "$permission" != ADMIN ]]; then
-    report unknown "$step: needs admin access to $repo to read"
-    return
-  fi
-  api_get "repos/$repo/actions/secrets/$SECRET"
+  local step="secret $SECRET" response rc
+  require_admin "$step" read || return
+  response=$(api_get "repos/$repo/actions/secrets/$SECRET")
   rc=$?
   if (( rc == 0 )); then
     report ok "$step"
-  elif (( rc == NOT_FOUND )); then
+  elif (( rc == GET_NOT_FOUND )); then
     report missing "$step: make the token version-pr-token describes and pass it on stdin to --apply ($APPLY_DOC)"
   else
-    report unknown "$step: $failure"
+    report unknown "$step: $response"
   fi
 }
 
 apply_version_pr_token() {
   local step="secret $SECRET"
   if [[ -z "$token" ]]; then
-    printf '%-8s %s\n' skipped "$step: no token on stdin"
+    skipped "$step: no token on stdin"
     return
   fi
   printf '%s' "$token" | gh secret set "$SECRET" --repo "$repo" > /dev/null 2> "$scratch/stderr" \
     || die "gh secret set $SECRET --repo $repo failed: $(stderr_line); expected it to save the token from stdin as $step"
   applied "$step"
-}
-
-stderr_line() {
-  tr '\n' ' ' < "$scratch/stderr"
 }
 
 npm_error_code() {
@@ -387,7 +391,39 @@ npm_field() {
   json 'Array.isArray(d) ? d[0] : d' <<< "$1"
 }
 
-# Prints what the user does to add package argv[1]'s Trusted Publisher, with the line they run.
+npm_config() {
+  local value
+  value=$(npm config get "$1" "$NPM_FORCE" 2> "$scratch/stderr") || { printf '%s' "npm config get $1 failed: $(stderr_line)"; return 1; }
+  [[ "$value" == undefined ]] || printf '%s' "$value"
+}
+
+package_registry() {
+  local name=$1 dir=$2 registry=""
+  if [[ -f "$dir/package.json" ]]; then
+    registry=$(json 'd.publishConfig && d.publishConfig.registry' < "$dir/package.json" 2> "$scratch/stderr") \
+      || { printf '%s' "$dir/package.json: $(stderr_line)"; return 1; }
+  fi
+  if [[ -z "$registry" && "$name" == @*/* ]]; then
+    registry=$(npm_config "${name%%/*}:registry") || { printf '%s' "$registry"; return 1; }
+  fi
+  if [[ -z "$registry" ]]; then
+    registry=$(npm_config registry) || { printf '%s' "$registry"; return 1; }
+  fi
+  printf '%s' "$registry"
+}
+
+registry_host() {
+  node -e 'process.stdout.write(new URL(process.argv[1]).host)' "$1" 2> /dev/null
+}
+
+dir_label() {
+  if [[ "$1" == "$REPOSITORY_ROOT" ]]; then
+    printf 'the repository root'
+  else
+    printf '%s' "$1"
+  fi
+}
+
 add_publisher() {
   local want args=(npm trust github "$1" --file "$release_workflow" --repo "$repo")
   if [[ "$visibility" == PUBLIC ]]; then
@@ -403,114 +439,130 @@ add_publisher() {
 
 # A package's Trusted Publisher is not readable without npm's one-time password, so this reads who published its
 # latest version: Trusted Publishing from GitHub Actions, and in a public repo the provenance naming the workflow.
-check_package_publisher() {
-  local name=$1 path=$2 out url source wanted=".github/workflows/$release_workflow"
-  never_published=false
+publisher_verdict() {
+  local name=$1 dir=$2 registry host out publisher url source wanted=".github/workflows/$release_workflow"
+  if ! registry=$(package_registry "$name" "$dir"); then
+    printf 'unknown\n%s' "$name: Trusted Publisher unknown: $registry"
+    return
+  fi
+  if ! host=$(registry_host "$registry"); then
+    printf 'unknown\n%s' "$name: Trusted Publisher unknown: expected its registry to be a URL, got '$registry'"
+    return
+  fi
+  if [[ "$host" != "$NPMJS_HOST" ]]; then
+    printf 'n/a\n%s' "$name: Trusted Publisher not applicable: $registry is not npmjs.org"
+    return
+  fi
   if ! out=$(npm view "$name" _npmUser.trustedPublisher.id "${NPM_READ_FLAGS[@]}" 2> /dev/null); then
     if [[ $(npm_error_code "$out") == E404 ]]; then
-      never_published=true
-      report missing "$name: never published, so it cannot take a Trusted Publisher; publish its first version by hand from $path, then run this with --apply for the line that adds one ($APPLY_DOC)"
+      printf 'unpublished\n%s' "$name: never published, so it cannot take a Trusted Publisher; publish its first version by hand from $(dir_label "$dir"), then run this with --apply for the line that adds one ($APPLY_DOC)"
     else
-      report unknown "$name: npm view failed: $(npm_error_summary "$out")"
+      printf 'unknown\n%s' "$name: npm view failed: $(npm_error_summary "$out")"
     fi
     return
   fi
-  if [[ $(npm_field "$out") != github ]]; then
-    report missing "$name: latest version not published by Trusted Publishing; $(add_publisher "$name")"
+  if ! publisher=$(npm_field "$out" 2> "$scratch/stderr"); then
+    printf 'unknown\n%s' "$name: Trusted Publisher unknown: $(stderr_line)"
+    return
+  fi
+  if [[ "$publisher" != github ]]; then
+    printf 'missing\n%s' "$name: latest version not published by Trusted Publishing; $(add_publisher "$name")"
     return
   fi
   if [[ "$visibility" != PUBLIC ]]; then
-    report ok "$name: latest version published by Trusted Publishing from GitHub Actions (which workflow is not checked in a ${visibility,,} repo)"
+    printf 'ok\n%s' "$name: latest version published by Trusted Publishing from GitHub Actions (which workflow is not checked in a ${visibility,,} repo)"
     return
   fi
   if ! out=$(npm view "$name" dist.attestations.url "${NPM_READ_FLAGS[@]}" 2> /dev/null); then
-    report unknown "$name: Trusted Publisher unknown: npm view failed: $(npm_error_summary "$out")"
+    printf 'unknown\n%s' "$name: Trusted Publisher unknown: npm view failed: $(npm_error_summary "$out")"
     return
   fi
-  url=$(npm_field "$out")
+  if ! url=$(npm_field "$out" 2> "$scratch/stderr"); then
+    printf 'unknown\n%s' "$name: Trusted Publisher unknown: $(stderr_line)"
+    return
+  fi
   if [[ -z "$url" ]]; then
-    report missing "$name: latest version published by Trusted Publishing without provenance, which would name its repo and workflow; $(add_publisher "$name")"
+    printf 'missing\n%s' "$name: latest version published by Trusted Publishing without provenance, which would name its repo and workflow; $(add_publisher "$name")"
     return
   fi
   if ! out=$(curl -fsS "$url" 2> "$scratch/stderr"); then
-    report unknown "$name: Trusted Publisher unknown: GET $url failed: $(stderr_line)"
+    printf 'unknown\n%s' "$name: Trusted Publisher unknown: GET $url failed: $(stderr_line)"
     return
   fi
   if ! source=$(node -e "$PROVENANCE_PROGRAM" <<< "$out" 2> "$scratch/stderr"); then
-    report unknown "$name: Trusted Publisher unknown: $(stderr_line)"
+    printf 'unknown\n%s' "$name: Trusted Publisher unknown: $(stderr_line)"
     return
   fi
   if [[ "$source" == "$repo $wanted" ]]; then
-    report ok "$name: latest version published by Trusted Publishing from $source"
+    printf 'ok\n%s' "$name: latest version published by Trusted Publishing from $source"
   else
-    report missing "$name: latest version published by Trusted Publishing from $source, not $repo $wanted; $(add_publisher "$name")"
+    printf 'missing\n%s' "$name: latest version published by Trusted Publishing from $source, not $repo $wanted; $(add_publisher "$name")"
   fi
 }
 
-# Sets packages to each Publishable package's name, a tab and its directory, one per line. Returns 1 with failure set
-# when pnpm cannot list them.
-load_packages() {
+check_package_publisher() {
+  local verdict status
+  verdict=$(publisher_verdict "$1" "$2")
+  status=${verdict%%$'\n'*}
+  [[ "$status" != unpublished ]] || status=missing
+  report "$status" "${verdict#*$'\n'}"
+}
+
+publishable_packages() {
   local listing
   if ! listing=$(pnpm -r ls --depth -1 --json 2> "$scratch/stderr"); then
-    failure="pnpm -r ls failed: $(stderr_line)"
+    printf '%s' "pnpm -r ls failed: $(stderr_line)"
     return 1
   fi
-  packages=$(json 'd.filter((p) => !p.private).map((p) => p.name + "\t" + (require("path").relative(process.cwd(), p.path).split(require("path").sep).join("/") || "the repository root"))' <<< "$listing" 2> "$scratch/stderr") \
-    || { failure="pnpm -r ls: $(stderr_line)"; return 1; }
+  json 'd.filter((p) => !p.private).map((p) => p.name + "\t" + (require("path").relative(process.cwd(), p.path).split(require("path").sep).join("/") || "'"$REPOSITORY_ROOT"'"))' <<< "$listing" 2> "$scratch/stderr" \
+    || { printf '%s' "pnpm -r ls: $(stderr_line)"; return 1; }
 }
 
-# Prints the commands that publish a package's first version from directory argv[1], as the Release's publish job
-# would: built by the root build script, and public when the Changesets config says so.
 first_publish_commands() {
-  local path=$1 publish="pnpm publish"
+  local dir=$1 publish="pnpm publish"
   [[ "$access" != public ]] || publish+=" --access public"
-  [[ "$path" == "the repository root" ]] || publish="cd $path && $publish"
+  [[ "$dir" == "$REPOSITORY_ROOT" ]] || publish="cd $dir && $publish"
   printf '  %s\n' "npm login" "pnpm install && pnpm run --if-present build" "$publish"
 }
 
-# Stops the script when a package was never published, printing the commands that publish it.
 stop_at_unpublished_packages() {
-  local name path unpublished=()
-  load_packages || return 0
+  local packages name dir verdict unpublished=()
+  packages=$(publishable_packages) || return 0
   [[ -n "$packages" ]] || return 0
-  while IFS=$'\t' read -r name path; do
-    probing=true
-    check_package_publisher "$name" "$path"
-    probing=false
-    [[ "$never_published" != true ]] || unpublished+=("$name"$'\t'"$path")
+  while IFS=$'\t' read -r name dir; do
+    verdict=$(publisher_verdict "$name" "$dir")
+    [[ "${verdict%%$'\n'*}" != unpublished ]] || unpublished+=("$name"$'\t'"$dir")
   done <<< "$packages"
   (( ${#unpublished[@]} > 0 )) || return 0
   for name in "${unpublished[@]}"; do
-    path=${name#*$'\t'}
+    dir=${name#*$'\t'}
     name=${name%%$'\t'*}
     printf '%-8s %s\n' stopped "$name: never published, so it cannot take a Trusted Publisher. Publish its first version yourself, from the Trunk, logged in to npm:"
-    first_publish_commands "$path"
+    first_publish_commands "$dir"
   done
   echo "then run this again with --apply for the line that adds its Trusted Publisher ($APPLY_DOC)."
   exit "$EXIT_MISSING"
 }
 
 check_publishable_packages() {
-  local name path
-  if ! load_packages; then
-    report unknown "Publishable packages: $failure"
+  local packages name dir
+  if ! packages=$(publishable_packages); then
+    report unknown "Publishable packages: $packages"
     return
   fi
   if [[ -z "$packages" ]]; then
     report ok "Publishable packages: none"
     return
   fi
-  while IFS=$'\t' read -r name path; do
-    check_package_publisher "$name" "$path"
+  while IFS=$'\t' read -r name dir; do
+    check_package_publisher "$name" "$dir"
   done <<< "$packages"
 }
 
-# apply_if_missing <check> <apply>: runs the check without reporting it, then the apply when the step is missing.
 apply_if_missing() {
-  probing=true
-  "$1"
-  probing=false
-  [[ "$last_status" != missing ]] || "$2"
+  local check=$1 apply=$2
+  ("$check") > /dev/null
+  (( $? != EXIT_MISSING )) || "$apply"
 }
 
 parse_args() {
