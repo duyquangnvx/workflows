@@ -74,8 +74,11 @@ jobs:
     env:
       pnpm_config_ignore_scripts: "true"
     steps:
+      # A changelog generator that names each Changeset's commit deepens a shallow clone with
+      # `git fetch`, which has no credentials here and so fails in a private repo.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
