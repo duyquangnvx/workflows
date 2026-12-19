@@ -9,7 +9,7 @@ A version of one package that its registry serves, with that version's tag on or
 _Avoid_: publish (only one step of it), deploy
 
 **Changeset**:
-A record of one change that names which packages it bumps, by how much, and the changelog text for it.
+A record of one change that names which packages it bumps, by how much, and the changelog text for it; an empty one names none, recording that the change releases nothing.
 _Avoid_: changelog entry, intent file
 
 **Version PR**:
