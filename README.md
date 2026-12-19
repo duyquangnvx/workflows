@@ -15,7 +15,7 @@ A new Consumer follows [docs/setup.md](docs/setup.md). It pins `@v1`; a change t
 
 ## Conventions
 
-- Every user-visible change comes with a Changeset in `.changeset/`, written by whoever makes the change, a person or an agent. A refactor or a test-only change needs none.
+- Every user-visible change comes with a Changeset in `.changeset/`, written by whoever makes the change, a person or an agent. A change that releases nothing, such as a refactor or a test-only change, comes with an empty Changeset (`pnpm changeset --empty`).
 - A Changeset for a breaking change, a `major` bump or a `minor` one below 1.0, says in its text how to upgrade: the generated CHANGELOG has no separate upgrade section, and agents read the CHANGELOG to upgrade.
 - Each package versions on its own. A Release is tagged `<pkg>@X.Y.Z` in a repo with several Publishable packages, and `vX.Y.Z` in a single-package repo.
 - On the Trunk, CI keeps a Version PR open that applies the pending Changesets. Merging it approves the Release; CI then publishes what the registry lacks, so rerunning a failed publish finishes it safely.
