@@ -357,8 +357,16 @@ apply_environment() {
   applied "$step: required reviewer, deployment branches $(join ", " "${branches[@]}")"
 }
 
+release_caller_passes_version_pr_token() {
+  grep -qE '^[[:space:]]*version-pr-token:' ".github/workflows/$release_workflow" 2> /dev/null
+}
+
 check_version_pr_token() {
   local step="secret $SECRET" response rc
+  if ! release_caller_passes_version_pr_token; then
+    report n/a "$step: the release caller passes no version-pr-token"
+    return
+  fi
   require_admin "$step" read || return
   response=$(api_get "repos/$repo/actions/secrets/$SECRET")
   rc=$?

@@ -68,13 +68,18 @@ jobs:
       id-token: write
     with:
       environment: release # public repos only
+```
+
+The caller grants every permission a job of `release` uses; each job then takes only its own. Pass `trunk` when the Trunk is not `main`, and list it under `branches` instead. When a ruleset requires checks on the Trunk, also pass [`version-pr-token`](release.md#inputs), so they run on the Version PR:
+
+```yaml
     secrets:
       version-pr-token: ${{ secrets.VERSION_PR_TOKEN }}
 ```
 
-The caller grants every permission a job of `release` uses; each job then takes only its own. Pass `trunk` when the Trunk is not `main`, and list it under `branches` instead. The workflow runs without [`version-pr-token`](release.md#inputs), but the default setup passes it so the Version PR's checks run.
+Without it the Version PR runs no checks; the changes it releases passed `check-package` on their own pull requests, and it only bumps versions and changelogs.
 
-Done when: the file exists, its `branches` are the Trunk, `release/*` and `next`, it passes `environment: release` exactly when the repo is public, and it passes `version-pr-token`.
+Done when: the file exists, its `branches` are the Trunk, `release/*` and `next`, it passes `environment: release` exactly when the repo is public, and it passes `version-pr-token` when a ruleset requires checks on the Trunk.
 
 ### 6. Point `AGENTS.md` at the Conventions
 
@@ -86,7 +91,7 @@ Done when: `AGENTS.md` has no release instructions beyond those lines, and they 
 
 Each needs the caller workflows above in place.
 
-1. On GitHub: let Actions create and approve pull requests, give a public repo the Environment `release`, and save the secret `VERSION_PR_TOKEN`, which [`--apply`](#apply-the-missing-settings) does.
+1. On GitHub: let Actions create and approve pull requests, give a public repo the Environment `release`, and, when the release caller passes `version-pr-token`, save the secret `VERSION_PR_TOKEN`, which [`--apply`](#apply-the-missing-settings) does.
 2. On npmjs.com: give each Publishable package a Trusted Publisher naming the Consumer, its release caller and, in a public repo, the Environment `release`: the user runs the [line the report prints](#add-the-trusted-publishers).
 3. A package npm does not have yet can't take a Trusted Publisher: the user publishes its first version by hand, with the commands [`--apply`](#apply-the-missing-settings) prints.
 
@@ -101,7 +106,7 @@ bash <(gh api 'repos/duyquangnvx/workflows/contents/scripts/setup-consumer.sh?re
 It needs `gh` logged in, `git`, `node`, `pnpm`, `npm` and `curl`, and reads:
 
 - the caller workflows of [step 2](#2-check-packages-on-pull-requests) and [step 5](#5-release-on-push), in `.github/workflows/`; pass `--workflow <file>` when the release caller is not `release.yml`, the name its Trusted Publishers must give;
-- the repository, from `origin`: whether Actions may create and approve pull requests, the Environment `release` with a required reviewer and the Trunk (the `baseBranch` of `.changeset/config.json`), `release/*` and `next` as deployment branches in a public repo, and the secret `VERSION_PR_TOKEN`, by name only. These need admin access to the repository;
+- the repository, from `origin`: whether Actions may create and approve pull requests, the Environment `release` with a required reviewer and the Trunk (the `baseBranch` of `.changeset/config.json`), `release/*` and `next` as deployment branches in a public repo, and the secret `VERSION_PR_TOKEN`, by name only, when the release caller passes `version-pr-token` (`n/a` otherwise). These need admin access to the repository;
 - each Publishable package, from `pnpm -r ls`: its registry, from its `publishConfig.registry` or else npm's configuration for its scope; whether that registry has it; and if so whether its latest version was published by Trusted Publishing from GitHub Actions. In a public repo the check also fetches that version's provenance and matches the repository and workflow it names against this repository and the release caller. npm shows a package's Trusted Publishers only after a one-time password, so the check reads who published instead, needing no `npm login`: a Trusted Publisher added since the latest version shows as `ok` only after the first Release from CI. The provenance does not name the Environment, and a private repo's check does not check the workflow. A package whose registry is not npmjs.org is `n/a`: Trusted Publishing is npmjs.org's, as [ADR 0001](adr/0001-release-with-changesets-from-ci.md#consequences) says of `@zp/*` on GitLab.
 
 Its exit status, which `--help` lists, is 0 only when every step is `ok` or `n/a`, so a Consumer can list it under its `## Verify`.
@@ -112,12 +117,12 @@ With `--apply`, the script first makes each GitHub step the report would name `m
 
 - It lets GitHub Actions create and approve pull requests, keeping the repository's default workflow permissions.
 - In a public repo, it creates the Environment `release` with the user running `--apply`, the one `gh` is logged in as, for required reviewer, who may approve their own runs, and adds the Trunk, `release/*` and `next` as its deployment branches. GitHub rejects a publish job from a branch the Environment does not allow, so a Line or a Prerelease would fail to publish. To an Environment that exists, it adds only what is missing: a reviewer when it has none, branch policies where it allows every branch or protected branches, and the branches it lacks. GitHub Free gives a private repo no Environments, so there the Version PR merge is the only gate, and the script creates none.
-- It saves the token on stdin as the repository secret `VERSION_PR_TOKEN`: the user makes the token that [`version-pr-token`](release.md#inputs) describes. Without a token on stdin it saves none, and the report still names the secret `missing`.
+- When the release caller passes `version-pr-token`, it saves the token on stdin as the repository secret `VERSION_PR_TOKEN`: the user makes the token that [`version-pr-token`](release.md#inputs) describes. Without a token on stdin it saves none, and the report still names the secret `missing`.
 - At a package npm does not have yet, it stops with exit status 1 before the report, after the steps above, and prints the commands that publish its first version from the Trunk: `npm login`, the root `build` script, then `pnpm publish` from the package's directory, with `--access public` when `.changeset/config.json` says `"access": "public"`. Running `--apply` again after the first publish goes on to the report.
 
 It changes only steps that are missing, so running it again changes nothing. A step it lacks the access to change stays in the report as it was, and a failed request stops it with exit status 2, naming the request.
 
-The token should reach neither the agent nor the shell history, so an agent runs `--apply` without one and asks the user to run this line, which waits for the token to be pasted, then Enter:
+The token should reach neither the agent nor the shell history, so an agent runs `--apply` without one and, when the release caller passes `version-pr-token`, asks the user to run this line, which waits for the token to be pasted, then Enter:
 
 ```sh
 read -rs TOKEN && printf %s "$TOKEN" | bash <(gh api 'repos/duyquangnvx/workflows/contents/scripts/setup-consumer.sh?ref=v1' -H 'Accept: application/vnd.github.raw') --apply

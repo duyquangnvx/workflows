@@ -65,6 +65,8 @@ EOF
 jobs:
   release:
     uses: duyquangnvx/workflows/.github/workflows/release.yml@v1
+    secrets:
+      version-pr-token: ${{ secrets.VERSION_PR_TOKEN }}
 EOF
   answer_repo_view PUBLIC ADMIN
   answer gh "api repos/acme/widget/actions/permissions/workflow" \
@@ -280,6 +282,30 @@ run_report
 expect_exit 1
 expect_line missing "secret VERSION_PR_TOKEN"
 
+without_version_pr_token() {
+  cat > "$repo/.github/workflows/release.yml" << 'EOF'
+jobs:
+  release:
+    uses: duyquangnvx/workflows/.github/workflows/release.yml@v1
+EOF
+  rm "$stubs/gh/$(stub_key "api repos/acme/widget/actions/secrets/VERSION_PR_TOKEN").code"
+}
+
+new_case "a release caller that passes no version-pr-token needs no secret"
+without_version_pr_token
+run_report
+expect_exit 0
+expect_line n/a "secret VERSION_PR_TOKEN: the release caller passes no version-pr-token"
+
+new_case "a release caller that passes no version-pr-token needs no admin access for the secret"
+without_version_pr_token
+answer_repo_view PRIVATE WRITE
+rm "$stubs/gh/$(stub_key "api repos/acme/widget/actions/permissions/workflow").code"
+run_report
+expect_exit 3
+expect_line n/a "secret VERSION_PR_TOKEN"
+expect_no_line unknown "secret VERSION_PR_TOKEN"
+
 new_case "settings only an admin can read are unknown to anyone else"
 answer_repo_view PUBLIC WRITE
 rm "$stubs/gh/$(stub_key "api repos/acme/widget/actions/permissions/workflow").code"
@@ -371,18 +397,18 @@ if grep -vE '^(gh repo view [^ ]+ --json [a-zA-Z,]+|gh api [^ ]+|npm config get 
   fail "expected only reads, got: $(cat "$stubs/calls.log")"
 fi
 
-new_case "an empty public repo is missing every step"
+new_case "an empty public repo is missing every step but the secret, which no caller asks for"
 rm "$repo/.github/workflows/check.yml" "$repo/.github/workflows/release.yml"
 answer gh "api repos/acme/widget/actions/permissions/workflow" \
   <<< '{"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}'
 not_found "api repos/acme/widget/environments/release"
-not_found "api repos/acme/widget/actions/secrets/VERSION_PR_TOKEN"
 npm_error E404 "Not Found" | answer npm "$PUBLISHER_FIELD" 1
 run_report
 expect_exit 1
 expect_no_line ok ""
 expect_no_line unknown ""
-(( $(grep -c '^missing ' <<< "$output") == 6 )) || fail "expected 6 missing steps"
+(( $(grep -c '^missing ' <<< "$output") == 5 )) || fail "expected 5 missing steps"
+expect_line n/a "secret VERSION_PR_TOKEN"
 
 readonly PERMISSIONS_PUT="api -X PUT repos/acme/widget/actions/permissions/workflow --input -"
 
@@ -495,6 +521,13 @@ expect_call "gh $SECRET_SET <<< s3cret-token"
 expect_line applied "secret VERSION_PR_TOKEN"
 expect_line ok "secret VERSION_PR_TOKEN"
 grep -qF s3cret-token <<< "$output" && fail "expected the token nowhere in the output"
+
+new_case "--apply saves no token when the release caller passes no version-pr-token"
+without_version_pr_token
+run_with_stdin "a-token" --apply
+expect_exit 0
+expect_no_writes
+expect_line n/a "secret VERSION_PR_TOKEN"
 
 new_case "--apply without a token on stdin saves no secret and reports it missing"
 not_found "api repos/acme/widget/actions/secrets/VERSION_PR_TOKEN"
