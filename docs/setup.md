@@ -37,9 +37,9 @@ Done when: the file exists, and its `check-package` job passes on a pull request
 
 ### 3. Add Changesets
 
-Run `pnpm add -Dw @changesets/cli@^3`, then `pnpm changeset init`. In `.changeset/config.json`, set `"access": "public"` for public scoped packages.
+Run `pnpm add -Dw @changesets/cli@^3`, then `pnpm changeset init`. In `.changeset/config.json`, set `baseBranch` to the Trunk and, for public scoped packages, `"access": "public"`.
 
-Done when: `.changeset/config.json` exists, its `baseBranch` is the Trunk (`release` fails otherwise, as its [`trunk` input](release.md#inputs) says), and its `access` is `public` when the repo publishes public scoped packages.
+Done when: the [setup check](#check-the-setup) reports `ok` for the Changesets config.
 
 ### 4. Keep registries in the project's `.npmrc`
 
