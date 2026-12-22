@@ -27,7 +27,6 @@ Single-context: `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents
 
 ## Verify
 
-- `bash scripts/check.sh`: lints every workflow, action and script, locally and in CI.
 - `gh pr checks <pr>`: shows the result of each self-test and lint job on a pull request.
 - `gh run view <run-id> --log-failed`: reads the log of a failed job; `gh run view <run-id> --log` reads all of it.
 - `gh run view <run-id> --json jobs`: lists each job's and step's outcome, such as an expected failure caught by `continue-on-error`.
