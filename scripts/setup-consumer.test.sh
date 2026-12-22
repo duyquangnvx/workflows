@@ -27,15 +27,23 @@ fi
 [[ -z "${input+set}" ]] || key+="__$(printf '%s' "$input" | cksum | cut -d' ' -f1)"
 answer="$STUB_DIR/$name/$key"
 if [[ "$name $*" == "pnpm config list --json" && ! -f "$answer.code" ]]; then
-  cat "${npm_config_userconfig:-$STUB_DIR/user.npmrc}" "${XDG_CONFIG_HOME:-$STUB_DIR/config}/pnpm/auth.ini" .npmrc 2> /dev/null | node -e '
+  node -e '
     const settings = { registry: "https://registry.npmjs.org/" };
-    for (const line of require("fs").readFileSync(0, "utf8").split("\n").filter((l) => l.includes("="))) {
-      const at = line.indexOf("=");
-      const key = line.slice(0, at);
-      settings[key] = key.startsWith("//") ? "(protected)" : line.slice(at + 1);
+    const fs = require("fs");
+    const [project, ...trusted] = process.argv.slice(1);
+    for (const file of [...trusted, project].filter((f) => fs.existsSync(f))) {
+      for (const line of fs.readFileSync(file, "utf8").split("\n").filter((l) => l.includes("="))) {
+        const at = line.indexOf("=");
+        const key = line.slice(0, at);
+        if (key.startsWith("//") && file === project && line.includes("${")) {
+          console.error(`[WARN] Ignored project-level auth setting "${key}"`);
+          continue;
+        }
+        settings[key] = key.startsWith("//") ? "(protected)" : line.slice(at + 1);
+      }
     }
     if (process.env.pnpm_config_registry) settings.registry = process.env.pnpm_config_registry;
-    console.log(JSON.stringify(settings));'
+    console.log(JSON.stringify(settings));' .npmrc "${npm_config_userconfig:-$STUB_DIR/user.npmrc}" "${XDG_CONFIG_HOME:-$STUB_DIR/config}/pnpm/auth.ini"
   exit
 fi
 if [[ ! -f "$answer.code" ]]; then
@@ -534,6 +542,84 @@ run_report
 expect_exit 3
 expect_line unknown "release caller settings: expected .github/workflows/release.yml to be a workflow"
 
+# Writes a release caller that is complete but for $1, extra JSON fields of its push, and $2, extra JSON fields of its job.
+release_caller_with() {
+  local branches=$1 push=${2:-} job=${3:-}
+  release_caller "{\"on\":{\"push\":{\"branches\":$branches$push}},\"jobs\":{\"release\":{\"uses\":\"duyquangnvx/workflows/.github/workflows/release.yml@v1\",\"with\":{\"environment\":\"release\"},$PASSES_TOKEN$job}}}" << EOF
+on: { push: { "branches": $branches$push } }
+jobs:
+  release:
+    uses: duyquangnvx/workflows/.github/workflows/release.yml@v1
+    with: { "environment": "release" }
+    $PASSES_TOKEN
+    # $job
+EOF
+}
+
+new_case "a push pattern that may cover a branch it does not name is unknown, not missing"
+release_caller_with '["main","release/**","next"]'
+run_report
+expect_exit 3
+expect_line unknown "release caller settings: its push branches may cover release/* through release/**, which this does not evaluate"
+release_caller_with '["**"]'
+run_report
+expect_exit 3
+expect_line unknown "release caller settings: its push branches may cover main, release/*, next through **, which this does not evaluate"
+
+new_case "a push pattern that cannot cover a branch leaves that branch missing, beside the one it may cover"
+release_caller_with '["mai?n","release/1.*"]'
+run_report
+expect_exit 1
+expect_line missing "release caller settings: its push branches lack release/*, next"
+expect_line unknown "release caller settings: its push branches may cover main through mai?n, which this does not evaluate"
+
+new_case "a push filtered by path is unknown"
+for filter in paths paths-ignore; do
+  release_caller_with '["main","release/*","next"]' ",\"$filter\":[\"packages/**\"]"
+  run_report
+  expect_exit 3
+  expect_line unknown "release caller settings: its push has $filter, which this does not evaluate"
+done
+
+new_case "a job that calls release only under a condition is unknown"
+release_caller_with '["main","release/*","next"]' '' ",\"if\":\"github.actor != 'bot'\""
+run_report
+expect_exit 3
+expect_line unknown "release caller settings: its job release has an if, which this does not evaluate"
+
+new_case "a release caller with both a missing and an unknown setting reports both"
+release_caller_with '["main","!release/0"]'
+run_report
+expect_exit 1
+expect_line missing "release caller settings: its push branches lack release/*, next"
+expect_line unknown "release caller settings: its push branches exclude !release/0"
+
+new_case "a version-pr-token passed in a flow map under a quoted key needs its secret"
+release_caller "$(caller_json '["main","release/*","next"]' '"with":{"environment":"release"}' "$PASSES_TOKEN")" << 'EOF'
+on: { push: { branches: [main, "release/*", next] } }
+jobs:
+  release: { uses: duyquangnvx/workflows/.github/workflows/release.yml@v1, with: { environment: release }, secrets: { "version-pr-token": "${{ secrets.VERSION_PR_TOKEN }}" } }
+EOF
+run_report
+expect_exit 0
+expect_line ok "secret VERSION_PR_TOKEN"
+
+new_case "a release caller that cannot be parsed leaves the secret unknown, and --apply saves none"
+parser_fails $'YAMLParseError: Flow sequence must end with a ] at line 2, column 1:\n'
+run_report
+expect_exit 3
+expect_line unknown "secret VERSION_PR_TOKEN: .github/workflows/release.yml could not be parsed: YAMLParseError: Flow sequence must end with a ]"
+run_with_stdin "a-token" --apply
+expect_exit 3
+expect_no_writes
+expect_line unknown "secret VERSION_PR_TOKEN: .github/workflows/release.yml could not be parsed"
+expect_no_line n/a "secret VERSION_PR_TOKEN"
+
+new_case "a run parses the release caller once, with --apply too"
+run_report --apply
+expect_exit 0
+(( $(grep -cF -- "$PARSE_YAML" "$stubs/calls.log") == 1 )) || fail "expected one parse, got: $(cat "$stubs/calls.log")"
+
 new_case "a repo without a release caller has no settings to report"
 rm "$repo/.github/workflows/release.yml"
 run_report
@@ -704,6 +790,20 @@ run_report
 expect_exit 3
 expect_line unknown "Changesets config: npm config get @acme:registry failed: npm error broken .npmrc"
 
+new_case "a Changesets config reports the packages it leaves restricted and every package it cannot read"
+echo '{"baseBranch":"main","access":"restricted"}' > "$repo/.changeset/config.json"
+mkdir -p "$repo/packages/one" "$repo/packages/two"
+echo '{' > "$repo/packages/one/package.json"
+echo '[' > "$repo/packages/two/package.json"
+answer pnpm "-r ls --depth -1 --json" << EOF
+[{"name":"@acme/one","path":"$repo/packages/one"},{"name":"@acme/widget","path":"$repo/packages/widget"},{"name":"@acme/two","path":"$repo/packages/two"}]
+EOF
+run_report
+expect_exit 1
+expect_line missing "Changesets config: access is restricted, so Changesets releases @acme/widget as restricted"
+expect_line unknown "Changesets config: packages/one/package.json: expected JSON, got: {"
+expect_line unknown "packages/two/package.json: expected JSON, got: ["
+
 new_case "a Changesets config is unknown when the packages cannot be listed"
 restricted_access_with_package '{"name":"@acme/widget","version":"1.0.0"}'
 answer pnpm "-r ls --depth -1 --json" 1 "ERR_PNPM_BROKEN" <<< ''
@@ -835,6 +935,24 @@ run_report
 expect_exit 3
 expect_line unknown "checks on the Version PR: acme/widget has no branch main"
 
+new_case "required checks are unknown when the Trunk's rules have an unexpected shape"
+passes_no_version_pr_token
+for rules in null '{}' '"text"' '[null]' '[{}]' '[{"type":"required_status_checks"}]' 'not JSON'; do
+  answer gh "$TRUNK_RULES" <<< "$rules"
+  run_report
+  expect_exit 3
+  expect_line unknown "checks on the Version PR: expected GET repos/acme/widget/rules/branches/main?per_page=100 to give a list of rules"
+done
+
+new_case "required checks are unknown when the Trunk's branch has an unexpected shape"
+passes_no_version_pr_token
+for branch in null '[]' '{"name":"main"}' '{"name":"main","protected":true}' '{"protected":true,"protection":{"required_status_checks":{"contexts":3}}}' 'not JSON'; do
+  answer gh "$TRUNK_BRANCH" <<< "$branch"
+  run_report
+  expect_exit 3
+  expect_line unknown "checks on the Version PR: expected GET repos/acme/widget/branches/main to say whether main is protected and by which checks"
+done
+
 new_case "settings only an admin can read are unknown to anyone else"
 answer_repo_view PUBLIC WRITE
 rm "$stubs/gh/$(stub_key "api repos/acme/widget/actions/permissions/workflow").code"
@@ -964,6 +1082,22 @@ expect_exit 1
 expect_line missing ".npmrc registries: the project's .npmrc holds a token (@acme:registry)"
 grep -qF s3cret-token <<< "$output" && fail "expected the token nowhere in the output"
 
+new_case "a token the project's .npmrc takes from an environment variable is missing its removal"
+# shellcheck disable=SC2016 # ${NPM_TOKEN} is npm's syntax, not a shell expansion.
+printf '%s\n' '//registry.npmjs.org/:_authToken=${NPM_TOKEN}' '//npm.example.com/:_authToken=${OTHER_TOKEN}' >> "$repo/.npmrc"
+run_report
+expect_exit 1
+expect_line missing ".npmrc registries: the project's .npmrc holds a token (//registry.npmjs.org/:_authToken, //npm.example.com/:_authToken)"
+
+new_case "a token as the user name in a registry's URL is a token, never shown"
+echo '@acme:registry=https://s3cret-token@npm.example.com/' > "$repo/.npmrc"
+answer npm "config get @acme:registry --force" <<< 'https://s3cret-token@npm.example.com/'
+run_report
+expect_exit 1
+expect_line missing ".npmrc registries: the project's .npmrc holds a token (@acme:registry)"
+expect_line n/a "@acme/widget: Trusted Publisher not applicable: https://npm.example.com/ is not npmjs.org"
+grep -qF s3cret-token <<< "$output" && fail "expected the token nowhere in the output"
+
 new_case "a repo without .npmrc whose packages publish to npmjs.org needs none"
 rm "$repo/.npmrc"
 run_report
@@ -976,6 +1110,14 @@ run_report
 expect_exit 3
 expect_line unknown ".npmrc registries: pnpm config list failed"
 grep -qF s3cret-token <<< "$output" && fail "expected the token nowhere in the output"
+
+new_case "a pnpm config list that is not an object with a registry leaves the registries unknown"
+for printed in null '[]' '{}' '"text"' 'not JSON'; do
+  answer pnpm "config list --json" <<< "$printed"
+  run_report
+  expect_exit 3
+  expect_line unknown ".npmrc registries: expected pnpm config list to print a JSON object with a registry"
+done
 
 new_case "a package.json that is not JSON leaves the registries unknown"
 widget_package '{'

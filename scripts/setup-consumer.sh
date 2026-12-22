@@ -71,20 +71,23 @@ if (!workflow || typeof workflow.repository !== "string" || typeof workflow.path
 console.log(workflow.repository.replace(/^https:\/\/github\.com\//, "") + " " + workflow.path);
 '
 
-# Prints "missing" or "unknown", a tab and the reason for each fault in the project .npmrc, given what pnpm reads from
-# it alone, what pnpm reads from everywhere, and the Publishable packages on stdin (name, tab, directory).
 readonly NPMRC_REGISTRIES_PROGRAM='
 const fs = require("fs");
 const [alone, everywhere] = process.argv.slice(1).map((file) => {
+  let config;
   try {
-    return JSON.parse(fs.readFileSync(file, "utf8"));
+    config = JSON.parse(fs.readFileSync(file, "utf8"));
   } catch {
-    console.log("unknown\texpected pnpm config list to print JSON");
+    config = null;
+  }
+  if (config === null || typeof config.registry !== "string") {
+    console.log("unknown\texpected pnpm config list to print a JSON object with a registry");
     process.exit(0);
   }
+  return config;
 });
 const missing = (reason) => console.log("missing\t" + reason);
-const holdsPassword = (value) => URL.canParse(value) && new URL(value).password !== "";
+const holdsCredentials = (value) => URL.canParse(value) && new URL(value).username + new URL(value).password !== "";
 const shown = (registry) => {
   if (!URL.canParse(registry)) return "a registry that is not a URL";
   const { protocol, host, pathname } = new URL(registry);
@@ -93,7 +96,7 @@ const shown = (registry) => {
 const scopeKey = (name) => (name.startsWith("@") ? name.split("/")[0] + ":registry" : "registry");
 const registryFor = (config, name) => shown(config[scopeKey(name)] || config.registry);
 
-const tokens = Object.keys(alone).filter((key) => /(^|:)(_authToken|_auth|_password|key)$/.test(key) || holdsPassword(alone[key]));
+const tokens = Object.keys(alone).filter((key) => /(^|:)(_authToken|_auth|_password|key)$/.test(key) || holdsCredentials(alone[key]));
 if (tokens.length > 0) missing("the project\u0027s .npmrc holds a token (" + tokens.join(", ") + ")");
 
 for (const line of fs.readFileSync(0, "utf8").split("\n").filter(Boolean)) {
@@ -137,36 +140,47 @@ console.log(JSON.stringify({
 }));
 '
 
-# Prints what setup step 5 finds wrong with the parsed release caller on stdin, and whether it passes version-pr-token:
 # https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#on
 readonly RELEASE_CALLER_PROGRAM='
 const caller = JSON.parse(require("fs").readFileSync(0, "utf8"));
 const [releaseWorkflow, trunk, defaultTrunk, visibility, environment, ...branches] = process.argv.slice(1);
 const isMap = (x) => typeof x === "object" && x !== null && !Array.isArray(x);
-if (!isMap(caller) || !isMap(caller.jobs) || !caller.on) {
-  console.log(JSON.stringify({ invalid: true }));
-  process.exit(0);
-}
+if (!isMap(caller) || !isMap(caller.jobs) || !caller.on) process.exit(1);
 const missing = [];
 const unknown = [];
 
+// ? and + repeat the character before them, so that character is not literal.
+const literalPrefix = (glob) => glob.match(/^(?:[^*?+[\\](?![?+]))*/)[0];
+
 const events = isMap(caller.on) ? caller.on : Object.fromEntries([].concat(caller.on).map((event) => [event, null]));
-const push = events.push || {};
+const push = isMap(events.push) ? events.push : {};
 if (!("push" in events)) {
   missing.push("it does not run on push; its push branches must be " + branches.join(", "));
 } else if (!push.branches) {
   missing.push("its push names no branches; they must be " + branches.join(", "));
 } else {
-  const patterns = [].concat(push.branches);
+  const patterns = [].concat(push.branches).map(String);
   const absent = branches.filter((branch) => !patterns.includes(branch));
-  const excluded = patterns.filter((pattern) => String(pattern).startsWith("!"));
-  if (absent.length > 0) missing.push("its push branches lack " + absent.join(", "));
+  const excluded = patterns.filter((pattern) => pattern.startsWith("!"));
+  const globs = patterns.filter((pattern) => !excluded.includes(pattern) && /[*?+[]/.test(pattern));
+  const mayCover = (glob, branch) => branch.startsWith(literalPrefix(glob));
+  const lacking = absent.filter((branch) => !globs.some((glob) => mayCover(glob, branch)));
+  const uncertain = absent.filter((branch) => !lacking.includes(branch));
+  const covering = globs.filter((glob) => uncertain.some((branch) => mayCover(glob, branch)));
+  if (lacking.length > 0) missing.push("its push branches lack " + lacking.join(", "));
+  if (uncertain.length > 0) {
+    unknown.push("its push branches may cover " + uncertain.join(", ") + " through " + covering.join(", ") + ", which this does not evaluate");
+  }
   if (excluded.length > 0) unknown.push("its push branches exclude " + excluded.join(", ") + ", which this does not evaluate");
 }
+for (const filter of ["paths", "paths-ignore"].filter((name) => name in push)) {
+  unknown.push("its push has " + filter + ", which this does not evaluate");
+}
 
-const jobs = Object.values(caller.jobs).filter((job) => isMap(job) && String(job.uses).startsWith(releaseWorkflow + "@"));
-if (jobs.length === 0) missing.push("no job calls " + releaseWorkflow);
-for (const job of jobs) {
+const callingJobs = Object.entries(caller.jobs).filter(([, job]) => isMap(job) && String(job.uses).startsWith(releaseWorkflow + "@"));
+if (callingJobs.length === 0) missing.push("no job calls " + releaseWorkflow);
+for (const [id, job] of callingJobs) {
+  if ("if" in job) unknown.push("its job " + id + " has an if, which this does not evaluate");
   const inputs = isMap(job.with) ? job.with : {};
   const input = (name) => {
     const value = String(inputs[name] ?? "");
@@ -187,8 +201,13 @@ for (const job of jobs) {
     missing.push("it passes environment: " + passedEnvironment + ", which a private repo must not");
   }
 }
-const passesToken = jobs.length === 0 ? null : jobs.every((job) => isMap(job.secrets) && Boolean(job.secrets["version-pr-token"]));
-console.log(JSON.stringify({ missing, unknown, passesToken }));
+const passesToken = ([, job]) => isMap(job.secrets) && Boolean(job.secrets["version-pr-token"]);
+console.log(JSON.stringify({
+  missing,
+  unknown,
+  everyJobPassesToken: callingJobs.length === 0 ? null : callingJobs.every(passesToken),
+  someJobPassesToken: callingJobs.some(passesToken),
+}));
 '
 
 # Changesets reads ignore as globs in order, where a later "!" pattern takes a package back out.
@@ -210,6 +229,8 @@ trunk=$DEFAULT_TRUNK
 apply=false
 token=""
 access=""
+release_caller_findings=""
+release_caller_fault=""
 
 usage() {
   cat << EOF
@@ -401,9 +422,7 @@ check_check_package_caller() {
   fi
 }
 
-# Succeeds for a released package that is public by every sign: scoped, on npmjs.org, with no access of its own.
-# When that cannot be read, prints why and returns EXIT_UNKNOWN.
-needs_public_access() {
+released_with_config_access() {
   local name=$1 dir=$2 answer registry host
   [[ "$name" == @*/* ]] || return 1
   if ! answer=$({ json '!d.version || Boolean(d.publishConfig && d.publishConfig.access)' < "$dir/package.json"; } 2> "$scratch/stderr"); then
@@ -421,7 +440,7 @@ needs_public_access() {
     return "$EXIT_UNKNOWN"
   fi
   if ! host=$(registry_host "$registry"); then
-    printf '%s' "expected the registry of $name to be a URL, got '$registry'"
+    printf '%s' "expected the registry of $name to be a URL"
     return "$EXIT_UNKNOWN"
   fi
   [[ "$host" == "$NPMJS_HOST" ]]
@@ -429,7 +448,7 @@ needs_public_access() {
 
 check_changesets_config() {
   local step="Changesets config" file=".changeset/config.json" doc="$SETUP_DOC#3-add-changesets"
-  local shown=${access:-unset} packages name dir reason rc unread="" restricted=()
+  local shown=${access:-unset} packages name dir reason rc unread=() restricted=()
   if [[ ! -f "$file" ]]; then
     report missing "$step: no $file; run pnpm add -Dw @changesets/cli@^3, then pnpm changeset init ($doc)"
     return
@@ -447,35 +466,33 @@ check_changesets_config() {
     return
   fi
   while IFS=$'\t' read -r name dir; do
-    reason=$(needs_public_access "$name" "$dir")
+    reason=$(released_with_config_access "$name" "$dir")
     rc=$?
     if (( rc == 0 )); then
       restricted+=("$name")
     elif (( rc == EXIT_UNKNOWN )); then
-      unread=$reason
+      unread+=("$reason")
     fi
   done <<< "$packages"
   if (( ${#restricted[@]} > 0 )); then
     report missing "$step: access is $shown, so Changesets releases $(join ", " "${restricted[@]}") as restricted; set \"access\": \"public\" in $file, or publishConfig.access to \"restricted\" in a package meant to be so ($doc)"
-  elif [[ -n "$unread" ]]; then
-    report unknown "$step: $unread"
-  else
+  fi
+  (( ${#unread[@]} == 0 )) || report unknown "$step: $(join "; " "${unread[@]}")"
+  if (( ${#restricted[@]} + ${#unread[@]} == 0 )); then
     report ok "$step: access is $shown, and no public scoped package relies on it"
   fi
 }
 
-# pnpm config list prints one merged configuration, so this links the project .npmrc into a directory of its own, away
-# from pnpm-workspace.yaml, and gives pnpm an empty user and global configuration.
+# pnpm config list prints one merged configuration, and drops a project .npmrc's credentials that name environment
+# variables. A user .npmrc keeps them, so this gives pnpm the project's as the user's, in a directory with no other.
 npmrc_alone() {
-  local dir="$scratch/npmrc-alone" variable
+  local dir="$scratch/npmrc-alone" file="$PWD/.npmrc" variable
   mkdir -p "$dir/project" "$dir/config"
-  : > "$dir/user.npmrc"
-  [[ ! -f .npmrc ]] || ln -sf "$PWD/.npmrc" "$dir/project/.npmrc"
   (
     while IFS= read -r variable; do
       [[ ! "${variable,,}" =~ ^p?npm_config_ ]] || unset "$variable"
     done < <(compgen -e)
-    cd "$dir/project" && npm_config_userconfig="$dir/user.npmrc" XDG_CONFIG_HOME="$dir/config" pnpm config list --json
+    cd "$dir/project" && npm_config_userconfig="$file" XDG_CONFIG_HOME="$dir/config" pnpm config list --json
   )
 }
 
@@ -486,7 +503,8 @@ check_npmrc_registries() {
     return
   fi
   packages=$(publishable_packages) || { listing_error=$packages; packages=""; }
-  findings=$(node -e "$NPMRC_REGISTRIES_PROGRAM" "$scratch/npmrc-alone.json" "$scratch/pnpm-config.json" <<< "$packages")
+  findings=$(node -e "$NPMRC_REGISTRIES_PROGRAM" "$scratch/npmrc-alone.json" "$scratch/pnpm-config.json" <<< "$packages" 2> /dev/null) \
+    || { report unknown "$step: could not compare the registries pnpm config list gives"; return; }
   faults=$(sed -n $'s/^missing\t//p' <<< "$findings")
   unknowns=$(sed -n $'s/^unknown\t//p' <<< "$findings")
   [[ -z "$listing_error" ]] || unknowns+="${unknowns:+; }$listing_error"
@@ -525,45 +543,61 @@ parse_yaml() {
   return 1
 }
 
-check_release_caller_settings() {
-  local step="release caller settings" file=".github/workflows/$release_workflow" branches=() caller findings missing unknown
-  if ! workflows_calling release.yml | grep -qxF "$file"; then
-    report n/a "$step: no release caller"
-    return
-  fi
+load_release_caller() {
+  local file=".github/workflows/$release_workflow" branches=() caller
+  workflows_calling release.yml | grep -qxF "$file" || return 0
   if ! caller=$(parse_yaml "$file"); then
-    report unknown "$step: $caller"
+    release_caller_fault=$caller
     return
   fi
   mapfile -t branches < <(deployment_branches)
-  findings=$(node -e "$RELEASE_CALLER_PROGRAM" "$WORKFLOWS_REPO/.github/workflows/release.yml" "$trunk" "$DEFAULT_TRUNK" "$visibility" "$ENVIRONMENT" "${branches[@]}" \
-    <<< "$caller" 2> "$scratch/stderr") || { report unknown "$step: $file: $(stderr_line)"; return; }
-  if [[ $(json 'd.invalid' <<< "$findings") == true ]]; then
-    report unknown "$step: expected $file to be a workflow, with on and jobs"
+  release_caller_findings=$(node -e "$RELEASE_CALLER_PROGRAM" "$WORKFLOWS_REPO/.github/workflows/release.yml" "$trunk" "$DEFAULT_TRUNK" "$visibility" "$ENVIRONMENT" "${branches[@]}" \
+    <<< "$caller" 2> /dev/null) || release_caller_fault="expected $file to be a workflow, with on and jobs"
+}
+
+check_release_caller_settings() {
+  local step="release caller settings" branches=() missing unknown
+  if [[ -n "$release_caller_fault" ]]; then
+    report unknown "$step: $release_caller_fault"
+    return
+  elif [[ -z "$release_caller_findings" ]]; then
+    report n/a "$step: no release caller"
     return
   fi
-  missing=$(json 'd.missing.join("; ")' <<< "$findings")
-  unknown=$(json 'd.unknown.join("; ")' <<< "$findings")
-  if [[ -n "$missing" ]]; then
-    report missing "$step: $missing ($SETUP_DOC#5-release-on-push)"
-  elif [[ -n "$unknown" ]]; then
-    report unknown "$step: $unknown"
-  else
+  missing=$(json 'd.missing.join("; ")' <<< "$release_caller_findings")
+  unknown=$(json 'd.unknown.join("; ")' <<< "$release_caller_findings")
+  [[ -z "$missing" ]] || report missing "$step: $missing ($SETUP_DOC#5-release-on-push)"
+  [[ -z "$unknown" ]] || report unknown "$step: $unknown"
+  if [[ -z "$missing$unknown" ]]; then
+    mapfile -t branches < <(deployment_branches)
     report ok "$step: push branches $(join ", " "${branches[@]}"), and the trunk and environment a ${visibility,,} repo passes"
   fi
-  check_version_pr_checks "$(json 'd.passesToken' <<< "$findings")"
+  check_version_pr_checks "$(json 'd.everyJobPassesToken' <<< "$release_caller_findings")"
+}
+
+json_boolean() {
+  local value
+  value=$(json "$1" 2> /dev/null) && [[ "$value" =~ ^(true|false)$ ]] && printf '%s' "$value"
 }
 
 # The branch says whether it is protected even where the plan refuses to list rules, as GitHub Free does for a private repo.
 trunk_requires_checks() {
-  local rules branch rules_rc rc
-  rules=$(api_get "repos/$repo/rules/branches/$trunk?per_page=$PER_PAGE")
+  local rules_path="repos/$repo/rules/branches/$trunk?per_page=$PER_PAGE" branch_path="repos/$repo/branches/$trunk"
+  local rules branch rules_rc rc required
+  rules=$(api_get "$rules_path")
   rules_rc=$?
-  if (( rules_rc == 0 )) && [[ $(json 'd.some((r) => r.type === "required_status_checks" && r.parameters.required_status_checks.length > 0)' <<< "$rules") == true ]]; then
-    echo true
-    return
+  if (( rules_rc == 0 )); then
+    if ! required=$(json_boolean 'd.every((r) => typeof r.type === "string")
+      ? d.some((r) => r.type === "required_status_checks" && [...r.parameters.required_status_checks].length > 0)
+      : null' <<< "$rules"); then
+      printf '%s' "expected GET $rules_path to give a list of rules"
+      return 1
+    elif [[ "$required" == true ]]; then
+      echo true
+      return
+    fi
   fi
-  branch=$(api_get "repos/$repo/branches/$trunk")
+  branch=$(api_get "$branch_path")
   rc=$?
   if (( rc == GET_NOT_FOUND )); then
     printf '%s' "$repo has no branch $trunk"
@@ -572,11 +606,19 @@ trunk_requires_checks() {
     printf '%s' "$branch"
     return 1
   fi
+  if ! required=$(json_boolean 'd.protected === false
+    ? false
+    : d.protected === true && Array.isArray(d.protection.required_status_checks.contexts)
+      ? d.protection.required_status_checks.contexts.length > 0
+      : null' <<< "$branch"); then
+    printf '%s' "expected GET $branch_path to say whether $trunk is protected and by which checks"
+    return 1
+  fi
   if (( rules_rc != 0 )) && [[ $(json 'd.protected' <<< "$branch") != false ]]; then
     printf '%s' "${rules:-the rules of $trunk are not readable}"
     return 1
   fi
-  json '((d.protection && d.protection.required_status_checks && d.protection.required_status_checks.contexts) || []).length > 0' <<< "$branch"
+  echo "$required"
 }
 
 check_version_pr_checks() {
@@ -698,13 +740,12 @@ apply_environment() {
   applied "$step: required reviewer, deployment branches $(join ", " "${branches[@]}")"
 }
 
-release_caller_passes_version_pr_token() {
-  grep -qE '^[[:space:]]*version-pr-token:' ".github/workflows/$release_workflow" 2> /dev/null
-}
-
 check_version_pr_token() {
   local step="secret $SECRET" response rc
-  if ! release_caller_passes_version_pr_token; then
+  if [[ -n "$release_caller_fault" ]]; then
+    report unknown "$step: $release_caller_fault"
+    return
+  elif [[ -z "$release_caller_findings" || $(json 'd.someJobPassesToken' <<< "$release_caller_findings") != true ]]; then
     report n/a "$step: the release caller passes no version-pr-token"
     return
   fi
@@ -766,6 +807,10 @@ package_registry() {
   printf '%s' "$registry"
 }
 
+without_credentials() {
+  node -e 'const url = new URL(process.argv[1]); url.username = url.password = ""; process.stdout.write(url.href)' "$1"
+}
+
 registry_host() {
   node -e 'process.stdout.write(new URL(process.argv[1]).host)' "$1" 2> /dev/null
 }
@@ -804,11 +849,11 @@ publisher_verdict() {
     return
   fi
   if ! host=$(registry_host "$registry"); then
-    publisher_unknown "$name" "expected its registry to be a URL, got '$registry'"
+    publisher_unknown "$name" "expected its registry to be a URL"
     return
   fi
   if [[ "$host" != "$NPMJS_HOST" ]]; then
-    printf 'n/a\n%s' "$name: Trusted Publisher not applicable: $registry is not npmjs.org"
+    printf 'n/a\n%s' "$name: Trusted Publisher not applicable: $(without_credentials "$registry") is not npmjs.org"
     return
   fi
   if ! out=$(npm view "$name" _npmUser.trustedPublisher.id "${NPM_READ_FLAGS[@]}" 2> /dev/null); then
@@ -960,6 +1005,7 @@ main() {
   load_repo
   load_changesets_config
   echo "Consumer $repo (${visibility,,}), Trunk $trunk, release caller $release_workflow"
+  load_release_caller
 
   if [[ "$apply" == true ]]; then
     apply_if_missing check_actions_approve_prs apply_actions_approve_prs
