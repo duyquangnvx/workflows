@@ -43,7 +43,7 @@ Done when: `.changeset/config.json` exists, its `baseBranch` is the Trunk (`rele
 
 Keep registry mappings, such as `@scope:registry=`, in the project's `.npmrc`: with pnpm, Changesets asks the `.npmrc` registry whether a version is already published. A `publishConfig.registry` may stay only when it names that same registry (npmjs.org when the `.npmrc` maps none), as an Agent CLI's does because agentcli builds its Setup Line from it. Keep tokens out of the project's `.npmrc`, which pnpm reads no environment variables in.
 
-Done when: every registry a package publishes to is mapped in the project's `.npmrc`, the `.npmrc` holds no token, and no `publishConfig.registry` names a registry other than the `.npmrc`'s.
+Done when: the [setup check](#check-the-setup) reports `.npmrc registries` as `ok` or `n/a`.
 
 ### 5. Release on push
 
