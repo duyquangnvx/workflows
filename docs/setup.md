@@ -8,7 +8,7 @@ How a repo becomes a Consumer of these workflows. The Consumer's agent does the 
 
 `pnpm publish` does Trusted Publishing itself, preferring it to a configured token since [11.0.7](https://github.com/pnpm/pnpm/releases/tag/v11.0.7) and alongside an `.npmrc` written by `actions/setup-node` since [11.1.3](https://github.com/pnpm/pnpm/releases/tag/v11.1.3).
 
-Name that version, exactly, in the root `package.json`'s `packageManager`.
+Name an exact version, 11.1.3 or later, in the root `package.json`'s `packageManager`.
 
 Done when: the [setup check](#check-the-setup) reports the pnpm version `ok`.
 
