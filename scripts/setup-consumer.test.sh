@@ -42,6 +42,10 @@ EOF
   chmod +x "$bin/$1"
 }
 
+package_manager() {
+  printf '{"name":"root","private":true,"packageManager":"%s"}\n' "$1" > "$repo/package.json"
+}
+
 new_case() {
   case_name=$1
   local dir="$work/case$((++case_count))"
@@ -56,6 +60,7 @@ new_case() {
   write_stub curl
   git init -q "$repo"
   git -C "$repo" remote add origin https://github.com/acme/widget.git
+  package_manager pnpm@11.1.3
   cat > "$repo/.github/workflows/check.yml" << 'EOF'
 jobs:
   check-package:
@@ -199,6 +204,54 @@ expect_exit 0
 expect_no_line missing ""
 expect_no_line unknown ""
 expect_line ok "check-package caller: .github/workflows/check.yml"
+
+new_case "a root package.json without packageManager is missing its pnpm version, with what to set"
+echo '{"name":"root","private":true}' > "$repo/package.json"
+run_report
+expect_exit 1
+expect_line missing 'pnpm version: the root package.json has no packageManager; set it to "pnpm@<version>", an exact version from 11.1.3 on'
+expect_line missing "docs/setup.md#1-use-pnpm-1113-or-later"
+
+new_case "a pnpm version older than 11.1.3 is missing, prereleases of 11.1.3 included"
+for old in 11.1.2 10.33.0 11.1.3-rc.0; do
+  package_manager "pnpm@$old"
+  run_report
+  expect_exit 1
+  expect_line missing "pnpm version: packageManager is pnpm@$old; set it to"
+done
+
+new_case "a pnpm version from 11.1.3 on is ok, with a prerelease of a later version or corepack's hash"
+for new in 11.10.0 12.0.0 11.2.0-beta.1; do
+  package_manager "pnpm@$new"
+  run_report
+  expect_exit 0
+  expect_line ok "pnpm version: pnpm@$new"
+done
+package_manager "pnpm@11.1.3+sha512.c85357fe17ca"
+run_report
+expect_exit 0
+expect_line ok "pnpm version: pnpm@11.1.3"
+expect_no_line ok "sha512"
+
+new_case "a package manager other than pnpm, or a pnpm that is not one exact version, is missing pnpm"
+for other in yarn@4.9.2 pnpm@^11.1.3 pnpm@11.1.3.4; do
+  package_manager "$other"
+  run_report
+  expect_exit 1
+  expect_line missing "pnpm version: packageManager is $other; set it to"
+done
+
+new_case "a repo without a root package.json is missing its pnpm version"
+rm "$repo/package.json"
+run_report
+expect_exit 1
+expect_line missing "pnpm version: no package.json at the repository root; add one whose packageManager is"
+
+new_case "a root package.json that is not JSON leaves the pnpm version unknown"
+echo '{"packageManager": "pnpm@11.1.3",}' > "$repo/package.json"
+run_report
+expect_exit 3
+expect_line unknown 'pnpm version: the root package.json: expected JSON, got: {"packageManager"'
 
 new_case "a missing check-package caller is reported"
 rm "$repo/.github/workflows/check.yml"
@@ -398,7 +451,7 @@ if grep -vE '^(gh repo view [^ ]+ --json [a-zA-Z,]+|gh api [^ ]+|npm config get 
 fi
 
 new_case "an empty public repo is missing every step but the secret, which no caller asks for"
-rm "$repo/.github/workflows/check.yml" "$repo/.github/workflows/release.yml"
+rm "$repo/package.json" "$repo/.github/workflows/check.yml" "$repo/.github/workflows/release.yml"
 answer gh "api repos/acme/widget/actions/permissions/workflow" \
   <<< '{"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}'
 not_found "api repos/acme/widget/environments/release"
@@ -407,7 +460,7 @@ run_report
 expect_exit 1
 expect_no_line ok ""
 expect_no_line unknown ""
-(( $(grep -c '^missing ' <<< "$output") == 5 )) || fail "expected 5 missing steps"
+(( $(grep -c '^missing ' <<< "$output") == 6 )) || fail "expected 6 missing steps"
 expect_line n/a "secret VERSION_PR_TOKEN"
 
 readonly PERMISSIONS_PUT="api -X PUT repos/acme/widget/actions/permissions/workflow --input -"

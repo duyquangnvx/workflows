@@ -15,6 +15,7 @@ readonly EXCERPT_LENGTH=300
 readonly ENVIRONMENT="release"
 readonly SECRET="VERSION_PR_TOKEN"
 readonly DEFAULT_TRUNK="main"
+readonly MIN_PNPM="11.1.3"
 readonly LINE_AND_PRERELEASE_BRANCHES=("release/*" "next")
 readonly NPMJS_HOST="registry.npmjs.org"
 readonly REPOSITORY_ROOT="."
@@ -230,6 +231,37 @@ workflows_calling() {
       echo "$file"
     fi
   done
+}
+
+pnpm_at_least_minimum() {
+  local number='(0|[1-9][0-9]*)' major minor patch prerelease min_major min_minor min_patch
+  [[ "$1" =~ ^pnpm@$number\.$number\.$number(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]] || return 1
+  major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]} patch=${BASH_REMATCH[3]} prerelease=${BASH_REMATCH[4]}
+  IFS=. read -r min_major min_minor min_patch <<< "$MIN_PNPM"
+  (( major == min_major )) || return $(( major < min_major ))
+  (( minor == min_minor )) || return $(( minor < min_minor ))
+  (( patch == min_patch )) || return $(( patch < min_patch ))
+  [[ -z "$prerelease" ]]
+}
+
+check_pnpm_version() {
+  local step="pnpm version" manager
+  local wanted="\"pnpm@<version>\", an exact version from $MIN_PNPM on ($SETUP_DOC#1-use-pnpm-${MIN_PNPM//./}-or-later)"
+  if [[ ! -e package.json ]]; then
+    report missing "$step: no package.json at the repository root; add one whose packageManager is $wanted"
+    return
+  fi
+  if ! manager=$(json 'd && d.packageManager' 2> "$scratch/stderr" < package.json); then
+    report unknown "$step: the root package.json: $(stderr_line)"
+    return
+  fi
+  if [[ -z "$manager" ]]; then
+    report missing "$step: the root package.json has no packageManager; set it to $wanted"
+  elif pnpm_at_least_minimum "$manager"; then
+    report ok "$step: ${manager%%+*}"
+  else
+    report missing "$step: packageManager is $manager; set it to $wanted"
+  fi
 }
 
 check_check_package_caller() {
@@ -627,6 +659,7 @@ main() {
     stop_at_unpublished_packages
   fi
 
+  check_pnpm_version
   check_check_package_caller
   check_release_caller
   check_actions_approve_prs
