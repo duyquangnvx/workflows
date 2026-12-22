@@ -3,7 +3,7 @@ set -uo pipefail
 
 script="$(cd "$(dirname "$0")" && pwd)/setup-consumer.sh"
 readonly script
-work=$(mktemp -d)
+work=$(cd "$(mktemp -d)" && pwd -P)
 trap 'rm -rf "$work"' EXIT
 failures=0
 case_name=""
