@@ -20,10 +20,11 @@ key=$(printf '%s' "$*" | tr -c 'A-Za-z0-9' '_')
 if [[ " $* " == *" --input - "* || "$*" == "secret set "* ]]; then
   input=$(cat)
   printf '%s %s <<< %s\n' "$name" "$*" "$input" >> "$STUB_DIR/calls.log"
-  key+="__$(printf '%s' "$input" | cksum | cut -d' ' -f1)"
 else
   printf '%s %s\n' "$name" "$*" >> "$STUB_DIR/calls.log"
+  [[ "$*" != "exec "* ]] || input=$(cat)
 fi
+[[ -z "${input+set}" ]] || key+="__$(printf '%s' "$input" | cksum | cut -d' ' -f1)"
 answer="$STUB_DIR/$name/$key"
 if [[ "$name $*" == "pnpm config list --json" && ! -f "$answer.code" ]]; then
   cat "${npm_config_userconfig:-$STUB_DIR/user.npmrc}" "${XDG_CONFIG_HOME:-$STUB_DIR/config}/pnpm/auth.ini" .npmrc 2> /dev/null | node -e '
@@ -73,10 +74,15 @@ jobs:
   check-package:
     uses: duyquangnvx/workflows/.github/workflows/check-package.yml@v1
 EOF
-  cat > "$repo/.github/workflows/release.yml" << 'EOF'
+  release_caller "$(caller_json '["main","release/*","next"]' '"with":{"environment":"release"}' "$PASSES_TOKEN")" << 'EOF'
+on:
+  push:
+    branches: [main, "release/*", next]
 jobs:
   release:
     uses: duyquangnvx/workflows/.github/workflows/release.yml@v1
+    with:
+      environment: release
     secrets:
       version-pr-token: ${{ secrets.VERSION_PR_TOKEN }}
 EOF
@@ -105,6 +111,70 @@ EOF
   answer npm "$PUBLISHER_FIELD" <<< $'[\n  "github"\n]'
   answer npm "$ATTESTATIONS_FIELD" <<< "[\"$ATTESTATIONS_URL\"]"
   provenance https://github.com/acme/widget .github/workflows/release.yml | answer curl "$ATTESTATIONS_GET"
+}
+
+readonly PARSE_YAML="exec --yes --prefer-offline --loglevel=error --package=yaml@2.9.1 -- yaml --json --single --strict"
+readonly TRUNK_RULES="api repos/acme/widget/rules/branches/main?per_page=100"
+readonly TRUNK_BRANCH="api repos/acme/widget/branches/main"
+readonly UNPROTECTED='{"name":"main","protected":false,"protection":{"enabled":false,"required_status_checks":{"enforcement_level":"off","contexts":[],"checks":[]}}}'
+# shellcheck disable=SC2016 # ${{ }} is a GitHub Actions expression, not a shell one.
+readonly PASSES_TOKEN='"secrets":{"version-pr-token":"${{ secrets.VERSION_PR_TOKEN }}"}'
+
+caller_json() {
+  local branches=$1 job='"uses":"duyquangnvx/workflows/.github/workflows/release.yml@v1"' field
+  shift
+  for field in "$@"; do
+    job+=",$field"
+  done
+  printf '{"on":{"push":{"branches":%s}},"jobs":{"release":{%s}}}' "$branches" "$job"
+}
+
+# Writes the release caller's YAML from stdin, and $1, the JSON the yaml package gives for it, as the parser's answer.
+release_caller() {
+  local file="$repo/.github/workflows/release.yml"
+  cat > "$file"
+  answer_input npm "$PARSE_YAML" "$(cat "$file")" <<< "$1"
+}
+
+passes_no_environment() {
+  release_caller "$(caller_json '["main","release/*","next"]' "$PASSES_TOKEN")" << 'EOF'
+on:
+  push:
+    branches: [main, "release/*", next]
+jobs:
+  release:
+    uses: duyquangnvx/workflows/.github/workflows/release.yml@v1
+    secrets:
+      version-pr-token: ${{ secrets.VERSION_PR_TOKEN }}
+EOF
+}
+
+passes_no_version_pr_token() {
+  release_caller "$(caller_json '["main","release/*","next"]' '"with":{"environment":"release"}')" << 'EOF'
+on:
+  push:
+    branches: [main, "release/*", next]
+jobs:
+  release:
+    uses: duyquangnvx/workflows/.github/workflows/release.yml@v1
+    with:
+      environment: release
+EOF
+  rm "$stubs/gh/$(stub_key "api repos/acme/widget/actions/secrets/VERSION_PR_TOKEN").code"
+  answer gh "$TRUNK_RULES" <<< '[{"type":"deletion"},{"type":"pull_request","parameters":{"required_approving_review_count":0}}]'
+  answer gh "$TRUNK_BRANCH" <<< "$UNPROTECTED"
+}
+
+passes_neither_environment_nor_token() {
+  passes_no_version_pr_token
+  release_caller "$(caller_json '["main","release/*","next"]')" << 'EOF'
+on:
+  push:
+    branches: [main, "release/*", next]
+jobs:
+  release:
+    uses: duyquangnvx/workflows/.github/workflows/release.yml@v1
+EOF
 }
 
 answer() {
@@ -214,6 +284,237 @@ expect_exit 0
 expect_no_line missing ""
 expect_no_line unknown ""
 expect_line ok "check-package caller: .github/workflows/check.yml"
+expect_line ok "release caller settings: "
+expect_line ok "checks on the Version PR: the release caller passes version-pr-token"
+
+new_case "a release caller whose push branches leave some out names them"
+release_caller "$(caller_json '"main"' '"with":{"environment":"release"}' "$PASSES_TOKEN")" << 'EOF'
+on:
+  push:
+    branches: main # not release/* or next
+jobs:
+  release:
+    uses: duyquangnvx/workflows/.github/workflows/release.yml@v1
+    with:
+      environment: release
+    secrets:
+      version-pr-token: ${{ secrets.VERSION_PR_TOKEN }}
+EOF
+run_report
+expect_exit 1
+expect_line missing "release caller settings: its push branches lack release/*, next"
+
+new_case "a release caller on a Trunk other than main is ok when it lists and passes it"
+mkdir "$repo/.changeset"
+echo '{"baseBranch":"develop"}' > "$repo/.changeset/config.json"
+answer gh "api repos/acme/widget/environments/release/deployment-branch-policies?per_page=100" \
+  <<< '{"total_count":3,"branch_policies":[{"name":"develop","type":"branch"},{"name":"next","type":"branch"},{"name":"release/*","type":"branch"}]}'
+release_caller "$(caller_json '["develop","release/*","next"]' '"with":{"trunk":"develop","environment":"release"}' "$PASSES_TOKEN")" << 'EOF'
+on:
+  push:
+    branches:
+      - develop
+      - release/*
+      - next
+jobs:
+  release:
+    uses: duyquangnvx/workflows/.github/workflows/release.yml@v1
+    with:
+      trunk: develop
+      environment: release
+    secrets:
+      version-pr-token: ${{ secrets.VERSION_PR_TOKEN }}
+EOF
+run_report
+expect_exit 0
+expect_line ok "release caller settings: push branches develop, release/*, next"
+
+new_case "a release caller that lists and passes main is missing a Trunk that is not main"
+mkdir "$repo/.changeset"
+echo '{"baseBranch":"develop"}' > "$repo/.changeset/config.json"
+run_report
+expect_exit 1
+expect_line missing "release caller settings: its push branches lack develop; it passes no trunk: develop"
+
+new_case "a public repo whose release caller passes no environment is missing it"
+release_caller "$(caller_json '["main","release/*","next"]' "$PASSES_TOKEN")" << 'EOF'
+on:
+  push:
+    branches: [main, "release/*", next]
+jobs:
+  release:
+    uses: duyquangnvx/workflows/.github/workflows/release.yml@v1
+    secrets:
+      version-pr-token: ${{ secrets.VERSION_PR_TOKEN }}
+EOF
+run_report
+expect_exit 1
+expect_line missing "release caller settings: it passes no environment: release, which a public repo needs"
+
+new_case "a public repo whose release caller passes another environment is missing release"
+release_caller "$(caller_json '["main","release/*","next"]' '"with":{"environment":"npm"}' "$PASSES_TOKEN")" << 'EOF'
+on:
+  push:
+    branches: [main, "release/*", next]
+jobs:
+  release:
+    uses: duyquangnvx/workflows/.github/workflows/release.yml@v1
+    with:
+      environment: npm
+    secrets:
+      version-pr-token: ${{ secrets.VERSION_PR_TOKEN }}
+EOF
+run_report
+expect_exit 1
+expect_line missing "release caller settings: it passes environment: npm, not release"
+
+new_case "a private repo whose release caller passes an environment is told to drop it"
+answer_repo_view PRIVATE ADMIN
+run_report
+expect_exit 1
+expect_line missing "release caller settings: it passes environment: release, which a private repo must not"
+
+new_case "an input the release caller computes in an expression is unknown"
+# shellcheck disable=SC2016 # ${{ }} is a GitHub Actions expression, not a shell one.
+release_caller "$(caller_json '["main","release/*","next"]' '"with":{"environment":"${{ vars.ENVIRONMENT }}"}' "$PASSES_TOKEN")" << 'EOF'
+on:
+  push:
+    branches: [main, "release/*", next]
+jobs:
+  release:
+    uses: duyquangnvx/workflows/.github/workflows/release.yml@v1
+    with:
+      environment: ${{ vars.ENVIRONMENT }}
+    secrets:
+      version-pr-token: ${{ secrets.VERSION_PR_TOKEN }}
+EOF
+run_report
+expect_exit 3
+expect_line unknown "release caller settings: it passes environment: \${{ vars.ENVIRONMENT }}, an expression"
+
+new_case "push branches with an exclusion are unknown"
+release_caller "$(caller_json '["main","release/*","next","!release/0"]' '"with":{"environment":"release"}' "$PASSES_TOKEN")" << 'EOF'
+on:
+  push:
+    branches: [main, "release/*", next, "!release/0"]
+jobs:
+  release:
+    uses: duyquangnvx/workflows/.github/workflows/release.yml@v1
+    with:
+      environment: release
+    secrets:
+      version-pr-token: ${{ secrets.VERSION_PR_TOKEN }}
+EOF
+run_report
+expect_exit 3
+expect_line unknown "release caller settings: its push branches exclude !release/0"
+
+new_case "a release caller on every push names no branches"
+release_caller "{\"on\":\"push\",\"jobs\":{\"release\":{\"uses\":\"duyquangnvx/workflows/.github/workflows/release.yml@v1\",\"with\":{\"environment\":\"release\"},$PASSES_TOKEN}}}" << 'EOF'
+on: push
+jobs:
+  release:
+    uses: duyquangnvx/workflows/.github/workflows/release.yml@v1
+    with:
+      environment: release
+    secrets:
+      version-pr-token: ${{ secrets.VERSION_PR_TOKEN }}
+EOF
+run_report
+expect_exit 1
+expect_line missing "release caller settings: its push names no branches"
+
+new_case "a release caller that lists push among its events names no branches"
+release_caller "{\"on\":[\"push\",\"workflow_dispatch\"],\"jobs\":{\"release\":{\"uses\":\"duyquangnvx/workflows/.github/workflows/release.yml@v1\",\"with\":{\"environment\":\"release\"},$PASSES_TOKEN}}}" << 'EOF'
+on: [push, workflow_dispatch]
+jobs:
+  release:
+    uses: duyquangnvx/workflows/.github/workflows/release.yml@v1
+    with:
+      environment: release
+    secrets:
+      version-pr-token: ${{ secrets.VERSION_PR_TOKEN }}
+EOF
+run_report
+expect_exit 1
+expect_line missing "release caller settings: its push names no branches"
+
+new_case "a release caller with an empty push names no branches"
+release_caller "{\"on\":{\"push\":null,\"workflow_dispatch\":null},\"jobs\":{\"release\":{\"uses\":\"duyquangnvx/workflows/.github/workflows/release.yml@v1\",\"with\":{\"environment\":\"release\"},$PASSES_TOKEN}}}" << 'EOF'
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  release:
+    uses: duyquangnvx/workflows/.github/workflows/release.yml@v1
+    with:
+      environment: release
+    secrets:
+      version-pr-token: ${{ secrets.VERSION_PR_TOKEN }}
+EOF
+run_report
+expect_exit 1
+expect_line missing "release caller settings: its push names no branches"
+
+new_case "a release caller that never runs on push is missing it"
+release_caller "{\"on\":{\"workflow_dispatch\":null},\"jobs\":{\"release\":{\"uses\":\"duyquangnvx/workflows/.github/workflows/release.yml@v1\",\"with\":{\"environment\":\"release\"},$PASSES_TOKEN}}}" << 'EOF'
+on:
+  workflow_dispatch:
+jobs:
+  release:
+    uses: duyquangnvx/workflows/.github/workflows/release.yml@v1
+    with:
+      environment: release
+    secrets:
+      version-pr-token: ${{ secrets.VERSION_PR_TOKEN }}
+EOF
+run_report
+expect_exit 1
+expect_line missing "release caller settings: it does not run on push"
+
+new_case "a release caller that calls release only in a comment is missing the call"
+release_caller '{"on":{"push":{"branches":["main","release/*","next"]}},"jobs":{"release":{"uses":"acme/other/.github/workflows/release.yml@v1"}}}' << 'EOF'
+on:
+  push:
+    branches: [main, "release/*", next]
+jobs:
+  release:
+    # uses: duyquangnvx/workflows/.github/workflows/release.yml@v1
+    uses: acme/other/.github/workflows/release.yml@v1
+EOF
+run_report
+expect_exit 1
+expect_line missing "release caller settings: no job calls duyquangnvx/workflows/.github/workflows/release.yml"
+
+parser_fails() {
+  answer_input npm "$PARSE_YAML" "$(cat "$repo/.github/workflows/release.yml")" 1 "$1" <<< ''
+}
+
+new_case "a release caller is unknown when the YAML parser cannot be fetched"
+parser_fails $'npm error code ECONNREFUSED\nnpm error FetchError: request to https://registry.npmjs.org/yaml failed, reason: connect ECONNREFUSED\nnpm error     at ClientRequest'
+run_report
+expect_exit 3
+expect_line unknown "release caller settings: .github/workflows/release.yml could not be parsed: npm error FetchError: request to https://registry.npmjs.org/yaml failed, reason: connect ECONNREFUSED"
+
+new_case "a release caller that is not valid YAML is unknown, naming the fault"
+parser_fails $'file:///npx/yaml/bin.mjs:10\n  } else if (error) throw error\n\nYAMLParseError: Flow sequence must end with a ] at line 2, column 1:\n'
+run_report
+expect_exit 3
+expect_line unknown "could not be parsed: YAMLParseError: Flow sequence must end with a ] at line 2, column 1"
+
+new_case "a release caller that is not a workflow is unknown"
+release_caller '"uses: duyquangnvx/workflows/.github/workflows/release.yml@v1"' \
+  <<< "'uses: duyquangnvx/workflows/.github/workflows/release.yml@v1'"
+run_report
+expect_exit 3
+expect_line unknown "release caller settings: expected .github/workflows/release.yml to be a workflow"
+
+new_case "a repo without a release caller has no settings to report"
+rm "$repo/.github/workflows/release.yml"
+run_report
+expect_exit 1
+expect_line missing "release caller: .github/workflows/release.yml"
+expect_line n/a "release caller settings: no release caller"
 
 new_case "a missing check-package caller is reported"
 rm "$repo/.github/workflows/check.yml"
@@ -284,6 +585,7 @@ expect_no_line missing "for main"
 
 new_case "a private repo is not asked for an Environment, and its package's Trusted Publishing needs no provenance"
 answer_repo_view PRIVATE ADMIN
+passes_no_environment
 rm "$stubs/gh/$(stub_key "api repos/acme/widget/environments/release").code"
 rm "$stubs/npm/$(stub_key "$ATTESTATIONS_FIELD").code"
 run_report
@@ -297,29 +599,72 @@ run_report
 expect_exit 1
 expect_line missing "secret VERSION_PR_TOKEN"
 
-without_version_pr_token() {
-  cat > "$repo/.github/workflows/release.yml" << 'EOF'
-jobs:
-  release:
-    uses: duyquangnvx/workflows/.github/workflows/release.yml@v1
-EOF
-  rm "$stubs/gh/$(stub_key "api repos/acme/widget/actions/secrets/VERSION_PR_TOKEN").code"
-}
-
 new_case "a release caller that passes no version-pr-token needs no secret"
-without_version_pr_token
+passes_no_version_pr_token
 run_report
 expect_exit 0
 expect_line n/a "secret VERSION_PR_TOKEN: the release caller passes no version-pr-token"
 
 new_case "a release caller that passes no version-pr-token needs no admin access for the secret"
-without_version_pr_token
+passes_neither_environment_nor_token
 answer_repo_view PRIVATE WRITE
 rm "$stubs/gh/$(stub_key "api repos/acme/widget/actions/permissions/workflow").code"
 run_report
 expect_exit 3
 expect_line n/a "secret VERSION_PR_TOKEN"
 expect_no_line unknown "secret VERSION_PR_TOKEN"
+
+new_case "a Trunk without required checks needs no version-pr-token"
+passes_no_version_pr_token
+run_report
+expect_exit 0
+expect_line ok "checks on the Version PR: main requires none"
+
+new_case "a release caller that passes no version-pr-token is missing it when a ruleset requires checks on the Trunk"
+passes_no_version_pr_token
+answer gh "$TRUNK_RULES" \
+  <<< '[{"type":"deletion"},{"type":"required_status_checks","parameters":{"strict_required_status_checks_policy":false,"required_status_checks":[{"context":"gate","integration_id":15368}]}}]'
+run_report
+expect_exit 1
+expect_line missing "checks on the Version PR: main requires checks, which do not run on a Version PR the release caller opens without version-pr-token"
+
+new_case "a release caller that passes no version-pr-token is missing it when branch protection requires checks on the Trunk"
+passes_no_version_pr_token
+answer gh "$TRUNK_BRANCH" \
+  <<< '{"name":"main","protected":true,"protection":{"enabled":true,"required_status_checks":{"enforcement_level":"non_admins","contexts":["build"],"checks":[{"context":"build","app_id":null}]}}}'
+run_report
+expect_exit 1
+expect_line missing "checks on the Version PR: main requires checks"
+
+no_rules_on_this_plan() {
+  answer gh "$TRUNK_RULES" 1 "gh: Upgrade to GitHub Pro or make this repository public to enable this feature. (HTTP 403)" \
+    <<< '{"message":"Upgrade to GitHub Pro or make this repository public to enable this feature.","status":"403"}'
+}
+
+new_case "a private repo whose plan has no rulesets requires no checks"
+answer_repo_view PRIVATE ADMIN
+passes_neither_environment_nor_token
+no_rules_on_this_plan
+run_report
+expect_exit 0
+expect_line ok "checks on the Version PR: main requires none"
+
+new_case "required checks are unknown when a protected Trunk's rules cannot be read"
+passes_no_version_pr_token
+answer gh "$TRUNK_RULES" 1 "gh: Server Error (HTTP 502)" <<< '{"message":"Server Error","status":"502"}'
+answer gh "$TRUNK_BRANCH" \
+  <<< '{"name":"main","protected":true,"protection":{"enabled":false,"required_status_checks":{"enforcement_level":"off","contexts":[],"checks":[]}}}'
+run_report
+expect_exit 3
+expect_line unknown "checks on the Version PR: GET repos/acme/widget/rules/branches/main?per_page=100 failed: gh: Server Error (HTTP 502)"
+
+new_case "required checks are unknown for a Trunk GitHub does not have"
+passes_no_version_pr_token
+answer gh "$TRUNK_RULES" <<< '[]'
+answer gh "$TRUNK_BRANCH" 1 "gh: Branch not found (HTTP 404)" <<< '{"message":"Branch not found","status":"404"}'
+run_report
+expect_exit 3
+expect_line unknown "checks on the Version PR: acme/widget has no branch main"
 
 new_case "settings only an admin can read are unknown to anyone else"
 answer_repo_view PUBLIC WRITE
@@ -482,7 +827,7 @@ expect_line unknown ".npmrc registries: pnpm -r ls failed: ERR_PNPM_NO_PKG_MANIF
 
 new_case "the report only reads"
 run_report
-if grep -vE '^(gh repo view [^ ]+ --json [a-zA-Z,]+|gh api [^ ]+|npm config get [^ ]+ --force|npm view [^ ]+ [a-zA-Z_.]+ --json --force|curl -fsS [^ ]+|pnpm -r ls --depth -1 --json|pnpm config list --json)$' "$stubs/calls.log" | grep -q .; then
+if grep -vE '^(gh repo view [^ ]+ --json [a-zA-Z,]+|gh api [^ ]+|npm config get [^ ]+ --force|npm view [^ ]+ [a-zA-Z_.]+ --json --force|npm '"$PARSE_YAML"'|curl -fsS [^ ]+|pnpm -r ls --depth -1 --json|pnpm config list --json)$' "$stubs/calls.log" | grep -q .; then
   fail "expected only reads, got: $(cat "$stubs/calls.log")"
 fi
 
@@ -582,6 +927,7 @@ expect_line ok "Environment release: required reviewer"
 
 new_case "--apply gives a private repo no Environment"
 answer_repo_view PRIVATE ADMIN
+passes_no_environment
 run_report --apply
 expect_exit 0
 grep -qF environments "$stubs/calls.log" && fail "expected no Environment call, got: $(cat "$stubs/calls.log")"
@@ -612,7 +958,7 @@ expect_line ok "secret VERSION_PR_TOKEN"
 grep -qF s3cret-token <<< "$output" && fail "expected the token nowhere in the output"
 
 new_case "--apply saves no token when the release caller passes no version-pr-token"
-without_version_pr_token
+passes_no_version_pr_token
 run_with_stdin "a-token" --apply
 expect_exit 0
 expect_no_writes
@@ -682,6 +1028,7 @@ grep -qF "npm trust" "$stubs/calls.log" && fail "expected no npm trust call, got
 
 new_case "--apply prints the line that adds a private repo's Trusted Publisher without an Environment"
 answer_repo_view PRIVATE ADMIN
+passes_no_environment
 answer npm "$PUBLISHER_FIELD" <<< ''
 run_report --apply
 expect_exit 1

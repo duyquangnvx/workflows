@@ -22,6 +22,8 @@ readonly REPOSITORY_ROOT="."
 # --force makes that a warning and changes nothing else for npm config get, npm view and npm trust github.
 readonly NPM_FORCE=--force
 readonly NPM_READ_FLAGS=(--json "$NPM_FORCE")
+# https://github.com/eemeli/yaml: no dependencies and no install scripts.
+readonly YAML_PACKAGE="yaml@2.9.1"
 
 readonly JSON_PROGRAM='
 const text = require("fs").readFileSync(0, "utf8");
@@ -132,6 +134,60 @@ console.log(JSON.stringify({
   reviewers: reviewers.length > 0 ? reviewers : [{ type: "User", id: Number(me) }],
   deployment_branch_policy: { protected_branches: false, custom_branch_policies: true },
 }));
+'
+
+# Prints what setup step 5 finds wrong with the parsed release caller on stdin, and whether it passes version-pr-token:
+# https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#on
+readonly RELEASE_CALLER_PROGRAM='
+const caller = JSON.parse(require("fs").readFileSync(0, "utf8"));
+const [releaseWorkflow, trunk, defaultTrunk, visibility, environment, ...branches] = process.argv.slice(1);
+const isMap = (x) => typeof x === "object" && x !== null && !Array.isArray(x);
+if (!isMap(caller) || !isMap(caller.jobs) || !caller.on) {
+  console.log(JSON.stringify({ invalid: true }));
+  process.exit(0);
+}
+const missing = [];
+const unknown = [];
+
+const events = isMap(caller.on) ? caller.on : Object.fromEntries([].concat(caller.on).map((event) => [event, null]));
+const push = events.push || {};
+if (!("push" in events)) {
+  missing.push("it does not run on push; its push branches must be " + branches.join(", "));
+} else if (!push.branches) {
+  missing.push("its push names no branches; they must be " + branches.join(", "));
+} else {
+  const patterns = [].concat(push.branches);
+  const absent = branches.filter((branch) => !patterns.includes(branch));
+  const excluded = patterns.filter((pattern) => String(pattern).startsWith("!"));
+  if (absent.length > 0) missing.push("its push branches lack " + absent.join(", "));
+  if (excluded.length > 0) unknown.push("its push branches exclude " + excluded.join(", ") + ", which this does not evaluate");
+}
+
+const jobs = Object.values(caller.jobs).filter((job) => isMap(job) && String(job.uses).startsWith(releaseWorkflow + "@"));
+if (jobs.length === 0) missing.push("no job calls " + releaseWorkflow);
+for (const job of jobs) {
+  const inputs = isMap(job.with) ? job.with : {};
+  const input = (name) => {
+    const value = String(inputs[name] ?? "");
+    if (!/\$\{\{/.test(value)) return value;
+    unknown.push("it passes " + name + ": " + value + ", an expression this does not evaluate");
+    return null;
+  };
+  const passedTrunk = input("trunk");
+  if (passedTrunk !== null && (passedTrunk || defaultTrunk) !== trunk) {
+    missing.push(passedTrunk ? "it passes trunk: " + passedTrunk + ", not " + trunk : "it passes no trunk: " + trunk);
+  }
+  const passedEnvironment = input("environment");
+  if (visibility === "PUBLIC" && passedEnvironment === "") {
+    missing.push("it passes no environment: " + environment + ", which a public repo needs");
+  } else if (visibility === "PUBLIC" && passedEnvironment !== null && passedEnvironment !== environment) {
+    missing.push("it passes environment: " + passedEnvironment + ", not " + environment);
+  } else if (visibility !== "PUBLIC" && passedEnvironment) {
+    missing.push("it passes environment: " + passedEnvironment + ", which a private repo must not");
+  }
+}
+const passesToken = jobs.length === 0 ? null : jobs.every((job) => isMap(job.secrets) && Boolean(job.secrets["version-pr-token"]));
+console.log(JSON.stringify({ missing, unknown, passesToken }));
 '
 
 missing_count=0
@@ -331,6 +387,89 @@ check_release_caller() {
   else
     report missing "release caller: $file does not call $WORKFLOWS_REPO/.github/workflows/release.yml; add it ($SETUP_DOC#5-release-on-push)"
   fi
+}
+
+# npm exec runs in the scratch directory, so neither the Consumer's devEngines nor its .npmrc applies to it.
+parse_yaml() {
+  local file=$PWD/$1 parsed fault
+  if parsed=$(cd "$scratch" && npm exec --yes --prefer-offline --loglevel=error --package="$YAML_PACKAGE" -- yaml --json --single --strict \
+    < "$file" 2> "$scratch/stderr"); then
+    printf '%s' "$parsed"
+    return
+  fi
+  fault=$(grep -m 1 'Error: ' "$scratch/stderr") || fault=$(stderr_line)
+  printf '%s' "$1 could not be parsed: $fault"
+  return 1
+}
+
+check_release_caller_settings() {
+  local step="release caller settings" file=".github/workflows/$release_workflow" branches=() caller findings missing unknown
+  if ! workflows_calling release.yml | grep -qxF "$file"; then
+    report n/a "$step: no release caller"
+    return
+  fi
+  if ! caller=$(parse_yaml "$file"); then
+    report unknown "$step: $caller"
+    return
+  fi
+  mapfile -t branches < <(deployment_branches)
+  findings=$(node -e "$RELEASE_CALLER_PROGRAM" "$WORKFLOWS_REPO/.github/workflows/release.yml" "$trunk" "$DEFAULT_TRUNK" "$visibility" "$ENVIRONMENT" "${branches[@]}" \
+    <<< "$caller" 2> "$scratch/stderr") || { report unknown "$step: $file: $(stderr_line)"; return; }
+  if [[ $(json 'd.invalid' <<< "$findings") == true ]]; then
+    report unknown "$step: expected $file to be a workflow, with on and jobs"
+    return
+  fi
+  missing=$(json 'd.missing.join("; ")' <<< "$findings")
+  unknown=$(json 'd.unknown.join("; ")' <<< "$findings")
+  if [[ -n "$missing" ]]; then
+    report missing "$step: $missing ($SETUP_DOC#5-release-on-push)"
+  elif [[ -n "$unknown" ]]; then
+    report unknown "$step: $unknown"
+  else
+    report ok "$step: push branches $(join ", " "${branches[@]}"), and the trunk and environment a ${visibility,,} repo passes"
+  fi
+  check_version_pr_checks "$(json 'd.passesToken' <<< "$findings")"
+}
+
+# The branch says whether it is protected even where the plan refuses to list rules, as GitHub Free does for a private repo.
+trunk_requires_checks() {
+  local rules branch rules_rc rc
+  rules=$(api_get "repos/$repo/rules/branches/$trunk?per_page=$PER_PAGE")
+  rules_rc=$?
+  if (( rules_rc == 0 )) && [[ $(json 'd.some((r) => r.type === "required_status_checks" && r.parameters.required_status_checks.length > 0)' <<< "$rules") == true ]]; then
+    echo true
+    return
+  fi
+  branch=$(api_get "repos/$repo/branches/$trunk")
+  rc=$?
+  if (( rc == GET_NOT_FOUND )); then
+    printf '%s' "$repo has no branch $trunk"
+    return 1
+  elif (( rc != 0 )); then
+    printf '%s' "$branch"
+    return 1
+  fi
+  if (( rules_rc != 0 )) && [[ $(json 'd.protected' <<< "$branch") != false ]]; then
+    printf '%s' "${rules:-the rules of $trunk are not readable}"
+    return 1
+  fi
+  json '((d.protection && d.protection.required_status_checks && d.protection.required_status_checks.contexts) || []).length > 0' <<< "$branch"
+}
+
+check_version_pr_checks() {
+  local passes_token=$1 step="checks on the Version PR" required
+  case $passes_token in
+    true) report ok "$step: the release caller passes version-pr-token" ;;
+    false)
+      if ! required=$(trunk_requires_checks); then
+        report unknown "$step: $required"
+      elif [[ "$required" == true ]]; then
+        report missing "$step: $trunk requires checks, which do not run on a Version PR the release caller opens without version-pr-token; pass it ($SETUP_DOC#5-release-on-push)"
+      else
+        report ok "$step: $trunk requires none"
+      fi
+      ;;
+  esac
 }
 
 check_actions_approve_prs() {
@@ -709,6 +848,7 @@ main() {
   check_check_package_caller
   check_npmrc_registries
   check_release_caller
+  check_release_caller_settings
   check_actions_approve_prs
   check_environment
   check_version_pr_token
