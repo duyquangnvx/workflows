@@ -79,7 +79,7 @@ The caller grants every permission a job of `release` uses; each job then takes 
 
 Without it the Version PR runs no checks; the changes it releases passed `check-package` on their own pull requests, and it only bumps versions and changelogs.
 
-Done when: the file exists, its `branches` are the Trunk, `release/*` and `next`, it passes `environment: release` exactly when the repo is public, and it passes `version-pr-token` when a ruleset requires checks on the Trunk.
+Done when: the [setup check](#check-the-setup) reports `release caller`, `release caller settings` and `checks on the Version PR` as `ok`.
 
 ### 6. Point `AGENTS.md` at the Conventions
 
@@ -105,8 +105,8 @@ bash <(gh api 'repos/duyquangnvx/workflows/contents/scripts/setup-consumer.sh?re
 
 It needs `gh` logged in, `git`, `node`, `pnpm`, `npm` and `curl`, and reads:
 
-- the caller workflows of [step 2](#2-check-packages-on-pull-requests) and [step 5](#5-release-on-push), in `.github/workflows/`; pass `--workflow <file>` when the release caller is not `release.yml`, the name its Trusted Publishers must give;
-- the repository, from `origin`: whether Actions may create and approve pull requests, the Environment `release` with a required reviewer and the Trunk (the `baseBranch` of `.changeset/config.json`), `release/*` and `next` as deployment branches in a public repo, and the secret `VERSION_PR_TOKEN`, by name only, when the release caller passes `version-pr-token` (`n/a` otherwise). These need admin access to the repository;
+- the caller workflows of [step 2](#2-check-packages-on-pull-requests) and [step 5](#5-release-on-push), in `.github/workflows/`; pass `--workflow <file>` when the release caller is not `release.yml`, the name its Trusted Publishers must give. It parses the release caller with the [`yaml`](https://www.npmjs.com/package/yaml) package, which `npm exec` fetches from the registry;
+- the repository, from `origin`: whether a ruleset or branch protection requires checks on the Trunk, when the release caller passes no `version-pr-token`; whether Actions may create and approve pull requests, the Environment `release` with a required reviewer and the Trunk (the `baseBranch` of `.changeset/config.json`), `release/*` and `next` as deployment branches in a public repo, and the secret `VERSION_PR_TOKEN`, by name only, when the release caller passes `version-pr-token` (`n/a` otherwise). All but the first need admin access to the repository;
 - each Publishable package, from `pnpm -r ls`: its registry, from its `publishConfig.registry` or else npm's configuration for its scope; whether that registry has it; and if so whether its latest version was published by Trusted Publishing from GitHub Actions. In a public repo the check also fetches that version's provenance and matches the repository and workflow it names against this repository and the release caller. npm shows a package's Trusted Publishers only after a one-time password, so the check reads who published instead, needing no `npm login`: a Trusted Publisher added since the latest version shows as `ok` only after the first Release from CI. The provenance does not name the Environment, and a private repo's check does not check the workflow. A package whose registry is not npmjs.org is `n/a`: Trusted Publishing is npmjs.org's, as [ADR 0001](adr/0001-release-with-changesets-from-ci.md#consequences) says of `@zp/*` on GitLab.
 
 Its exit status, which `--help` lists, is 0 only when every step is `ok` or `n/a`, so a Consumer can list it under its `## Verify`.
