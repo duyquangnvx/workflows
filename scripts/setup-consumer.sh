@@ -91,6 +91,14 @@ console.log(JSON.stringify({
 }));
 '
 
+# Changesets reads ignore as globs in order, where a later "!" pattern takes a package back out.
+readonly CHANGESETS_IGNORES='
+(d.ignore || []).reduce((ignored, glob) => {
+  const matches = (pattern) => require("path").matchesGlob(process.env.PACKAGE, pattern);
+  return glob.startsWith("!") ? ignored && !matches(glob.slice(1)) : ignored || matches(glob);
+}, false)
+'
+
 missing_count=0
 unknown_count=0
 release_workflow=$DEFAULT_RELEASE_WORKFLOW
@@ -239,6 +247,69 @@ check_check_package_caller() {
     report ok "check-package caller: ${callers//$'\n'/, }"
   else
     report missing "check-package caller: no workflow in .github/workflows calls $WORKFLOWS_REPO/.github/workflows/check-package.yml; add it ($SETUP_DOC#2-check-packages-on-pull-requests)"
+  fi
+}
+
+# Succeeds for a released package that is public by every sign: scoped, on npmjs.org, with no access of its own.
+# When that cannot be read, prints why and returns EXIT_UNKNOWN.
+needs_public_access() {
+  local name=$1 dir=$2 answer registry host
+  [[ "$name" == @*/* ]] || return 1
+  if ! answer=$({ json '!d.version || Boolean(d.publishConfig && d.publishConfig.access)' < "$dir/package.json"; } 2> "$scratch/stderr"); then
+    printf '%s' "$dir/package.json: $(stderr_line)"
+    return "$EXIT_UNKNOWN"
+  fi
+  [[ "$answer" == false ]] || return 1
+  if ! answer=$(PACKAGE=$name json "$CHANGESETS_IGNORES" < .changeset/config.json 2> "$scratch/stderr"); then
+    printf '%s' "cannot match $name against the config's ignore, which needs Node.js 22.5 or later: $(stderr_line)"
+    return "$EXIT_UNKNOWN"
+  fi
+  [[ "$answer" == false ]] || return 1
+  if ! registry=$(package_registry "$name" "$dir"); then
+    printf '%s' "$registry"
+    return "$EXIT_UNKNOWN"
+  fi
+  if ! host=$(registry_host "$registry"); then
+    printf '%s' "expected the registry of $name to be a URL, got '$registry'"
+    return "$EXIT_UNKNOWN"
+  fi
+  [[ "$host" == "$NPMJS_HOST" ]]
+}
+
+check_changesets_config() {
+  local step="Changesets config" file=".changeset/config.json" doc="$SETUP_DOC#3-add-changesets"
+  local shown=${access:-unset} packages name dir reason rc unread="" restricted=()
+  if [[ ! -f "$file" ]]; then
+    report missing "$step: no $file; run pnpm add -Dw @changesets/cli@^3, then pnpm changeset init ($doc)"
+    return
+  fi
+  if [[ "$access" == public ]]; then
+    report ok "$step: access is public"
+    return
+  fi
+  if [[ "$visibility" != PUBLIC ]]; then
+    report ok "$step: access is $shown, which releases scoped packages as restricted unless their publishConfig.access is public"
+    return
+  fi
+  if ! packages=$(publishable_packages); then
+    report unknown "$step: $packages"
+    return
+  fi
+  while IFS=$'\t' read -r name dir; do
+    reason=$(needs_public_access "$name" "$dir")
+    rc=$?
+    if (( rc == 0 )); then
+      restricted+=("$name")
+    elif (( rc == EXIT_UNKNOWN )); then
+      unread=$reason
+    fi
+  done <<< "$packages"
+  if (( ${#restricted[@]} > 0 )); then
+    report missing "$step: access is $shown, so Changesets releases $(join ", " "${restricted[@]}") as restricted; set \"access\": \"public\" in $file, or publishConfig.access to \"restricted\" in a package meant to be so ($doc)"
+  elif [[ -n "$unread" ]]; then
+    report unknown "$step: $unread"
+  else
+    report ok "$step: access is $shown, and no public scoped package relies on it"
   fi
 }
 
@@ -628,6 +699,7 @@ main() {
   fi
 
   check_check_package_caller
+  check_changesets_config
   check_release_caller
   check_actions_approve_prs
   check_environment

@@ -48,7 +48,7 @@ new_case() {
   repo="$dir/repo"
   stubs="$dir/stubs"
   bin="$dir/bin"
-  mkdir -p "$repo/.github/workflows" "$stubs/gh" "$stubs/npm" "$stubs/pnpm" "$stubs/curl" "$bin"
+  mkdir -p "$repo/.github/workflows" "$repo/.changeset" "$stubs/gh" "$stubs/npm" "$stubs/pnpm" "$stubs/curl" "$bin"
   : > "$stubs/calls.log"
   write_stub gh
   write_stub npm
@@ -68,6 +68,7 @@ jobs:
     secrets:
       version-pr-token: ${{ secrets.VERSION_PR_TOKEN }}
 EOF
+  echo '{"baseBranch":"main","access":"public"}' > "$repo/.changeset/config.json"
   answer_repo_view PUBLIC ADMIN
   answer gh "api repos/acme/widget/actions/permissions/workflow" \
     <<< '{"default_workflow_permissions":"read","can_approve_pull_request_reviews":true}'
@@ -199,6 +200,7 @@ expect_exit 0
 expect_no_line missing ""
 expect_no_line unknown ""
 expect_line ok "check-package caller: .github/workflows/check.yml"
+expect_line ok "Changesets config"
 
 new_case "a missing check-package caller is reported"
 rm "$repo/.github/workflows/check.yml"
@@ -224,6 +226,102 @@ new_case "--workflow takes only a file name ending in .yml or .yaml"
 run_report --workflow .github/workflows/release.yml
 expect_exit 2
 expect_text "--workflow expects"
+
+new_case "a repo without a Changesets config is missing it"
+rm "$repo/.changeset/config.json"
+run_report
+expect_exit 1
+expect_line missing "Changesets config: no .changeset/config.json; run pnpm add -Dw @changesets/cli@^3, then pnpm changeset init"
+expect_text "docs/setup.md#3-add-changesets"
+
+widget_package() {
+  mkdir -p "$repo/packages/widget"
+  echo "$1" > "$repo/packages/widget/package.json"
+}
+
+restricted_access_with_package() {
+  echo "{\"baseBranch\":\"main\",\"access\":\"restricted\"${2:-}}" > "$repo/.changeset/config.json"
+  widget_package "$1"
+}
+
+new_case "a Changesets config that leaves access unset is missing it for a public scoped package"
+echo '{"baseBranch":"main"}' > "$repo/.changeset/config.json"
+widget_package '{"name":"@acme/widget","version":"1.0.0"}'
+run_report
+expect_exit 1
+expect_line missing "Changesets config: access is unset, so Changesets releases @acme/widget as restricted; set \"access\": \"public\" in .changeset/config.json"
+expect_text "docs/setup.md#3-add-changesets"
+
+new_case "a Changesets config with restricted access is missing public access for a public scoped package"
+restricted_access_with_package '{"name":"@acme/widget","version":"1.0.0"}'
+run_report
+expect_exit 1
+expect_line missing "Changesets config: access is restricted, so Changesets releases @acme/widget as restricted"
+
+new_case "a Changesets config with restricted access is ok when publishConfig.access makes the package public"
+restricted_access_with_package '{"name":"@acme/widget","version":"1.0.0","publishConfig":{"access":"public"}}'
+run_report
+expect_exit 0
+expect_line ok "Changesets config"
+
+new_case "a Changesets config with restricted access is ok when publishConfig.access makes the package restricted on purpose"
+restricted_access_with_package '{"name":"@acme/widget","version":"1.0.0","publishConfig":{"access":"restricted"}}'
+run_report
+expect_exit 0
+expect_line ok "Changesets config"
+
+new_case "a Changesets config with restricted access is ok for a scoped package on another registry than npmjs.org"
+restricted_access_with_package '{"name":"@acme/widget","version":"1.0.0"}'
+answer npm "config get @acme:registry --force" <<< 'https://gitlab.example.com/api/v4/packages/npm/'
+run_report
+expect_exit 0
+expect_line ok "Changesets config"
+
+new_case "a Changesets config with restricted access is ok in a private repo"
+restricted_access_with_package '{"name":"@acme/widget","version":"1.0.0"}'
+answer_repo_view PRIVATE ADMIN
+run_report
+expect_exit 0
+expect_line ok "Changesets config"
+
+new_case "a Changesets config with restricted access is ok for a package it ignores"
+restricted_access_with_package '{"name":"@acme/widget","version":"1.0.0"}' ',"ignore":["@acme/wid*"]'
+run_report
+expect_exit 0
+expect_line ok "Changesets config"
+
+new_case "a Changesets config with restricted access is missing public access for a package its ignore takes back out"
+restricted_access_with_package '{"name":"@acme/widget","version":"1.0.0"}' ',"ignore":["@acme/*","!@acme/widget"]'
+run_report
+expect_exit 1
+expect_line missing "so Changesets releases @acme/widget as restricted"
+
+new_case "a Changesets config with restricted access is ok for a package without a version, which Changesets skips"
+restricted_access_with_package '{"name":"@acme/widget"}'
+run_report
+expect_exit 0
+expect_line ok "Changesets config"
+
+new_case "a Changesets config with restricted access is ok for an unscoped package"
+restricted_access_with_package '{"name":"widget","version":"1.0.0"}'
+answer pnpm "-r ls --depth -1 --json" <<< "[{\"name\":\"widget\",\"version\":\"1.0.0\",\"path\":\"$repo/packages/widget\",\"private\":false}]"
+run_report
+expect_line ok "Changesets config"
+expect_no_line missing "Changesets config"
+
+new_case "a Changesets config is unknown when a package's registry cannot be read"
+restricted_access_with_package '{"name":"@acme/widget","version":"1.0.0"}'
+answer npm "config get @acme:registry --force" 1 "npm error broken .npmrc" <<< ''
+run_report
+expect_exit 3
+expect_line unknown "Changesets config: npm config get @acme:registry failed: npm error broken .npmrc"
+
+new_case "a Changesets config is unknown when the packages cannot be listed"
+restricted_access_with_package '{"name":"@acme/widget","version":"1.0.0"}'
+answer pnpm "-r ls --depth -1 --json" 1 "ERR_PNPM_BROKEN" <<< ''
+run_report
+expect_exit 3
+expect_line unknown "Changesets config: pnpm -r ls failed: ERR_PNPM_BROKEN"
 
 new_case "Actions that may not approve pull requests are missing"
 answer gh "api repos/acme/widget/actions/permissions/workflow" \
@@ -260,7 +358,6 @@ expect_exit 1
 expect_line missing "Environment release: no deployment branch policy for next"
 
 new_case "the Trunk comes from the Changesets baseBranch"
-mkdir "$repo/.changeset"
 echo '{"baseBranch":"develop"}' > "$repo/.changeset/config.json"
 run_report
 expect_exit 1
@@ -599,7 +696,6 @@ expect_exit 1
 expect_text "  $PRIVATE_TRUST"
 
 new_case "--apply stops at a never-published package with its first-publish commands"
-mkdir "$repo/.changeset"
 echo '{"baseBranch":"main","access":"public"}' > "$repo/.changeset/config.json"
 npm_error E404 "Not Found" | answer npm "$PUBLISHER_FIELD" 1
 run_report --apply
