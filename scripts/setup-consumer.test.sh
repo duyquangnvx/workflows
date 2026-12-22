@@ -117,6 +117,7 @@ readonly PARSE_YAML="exec --yes --prefer-offline --loglevel=error --package=yaml
 readonly TRUNK_RULES="api repos/acme/widget/rules/branches/main?per_page=100"
 readonly TRUNK_BRANCH="api repos/acme/widget/branches/main"
 readonly UNPROTECTED='{"name":"main","protected":false,"protection":{"enabled":false,"required_status_checks":{"enforcement_level":"off","contexts":[],"checks":[]}}}'
+# shellcheck disable=SC2016 # ${{ }} is a GitHub Actions expression, not a shell one.
 readonly PASSES_TOKEN='"secrets":{"version-pr-token":"${{ secrets.VERSION_PR_TOKEN }}"}'
 
 caller_json() {
@@ -374,6 +375,7 @@ expect_exit 1
 expect_line missing "release caller settings: it passes environment: release, which a private repo must not"
 
 new_case "an input the release caller computes in an expression is unknown"
+# shellcheck disable=SC2016 # ${{ }} is a GitHub Actions expression, not a shell one.
 release_caller "$(caller_json '["main","release/*","next"]' '"with":{"environment":"${{ vars.ENVIRONMENT }}"}' "$PASSES_TOKEN")" << 'EOF'
 on:
   push:

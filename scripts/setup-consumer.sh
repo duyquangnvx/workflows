@@ -169,7 +169,7 @@ for (const job of jobs) {
   const inputs = isMap(job.with) ? job.with : {};
   const input = (name) => {
     const value = String(inputs[name] ?? "");
-    if (!value.includes("${{")) return value;
+    if (!/\$\{\{/.test(value)) return value;
     unknown.push("it passes " + name + ": " + value + ", an expression this does not evaluate");
     return null;
   };
