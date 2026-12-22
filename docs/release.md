@@ -18,7 +18,7 @@ The [`release`](../.github/workflows/release.yml) workflow keeps the Version PR 
 On Node 24, with the project's pnpm:
 
 1. `select-mode`: picks the jobs below. Fails unless `next` is in pre mode with tag `beta` and the other branches are not in pre mode.
-2. `version`, while a Changeset is pending: opens or updates the Version PR into the branch it ran on.
+2. `version`, while a Changeset is pending: opens or updates the Version PR into the branch it ran on, titled `chore: version packages`, which a rule on PR titles must allow.
 3. `pack`, when the registry lacks a version: runs the root `build` script, if any, and packs.
 4. `publish`, after `pack`, in the Environment: publishes, pushes tags and creates GitHub Releases.
 5. `repair-tags`, when there is nothing to release: pushes tags origin lacks. It tags the commit it runs on, which can be later than the Version PR's merge.

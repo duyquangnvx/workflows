@@ -119,4 +119,6 @@ After `npm login`, the user runs the line the report prints for each package, in
 npm trust github <package> --file <release caller> --repo <owner/name> [--env release] --allow-publish --yes --force
 ```
 
+`--force` is there because npm refuses to run in a project whose `devEngines` names pnpm.
+
 It names the release caller, not this repo's `release.yml`, as [ADR 0001](adr/0001-release-with-changesets-from-ci.md#consequences) says. A new Trusted Publisher expires unless it publishes within 2 days, so add it when a Release is ready to merge.
