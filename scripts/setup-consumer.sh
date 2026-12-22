@@ -68,6 +68,49 @@ if (!workflow || typeof workflow.repository !== "string" || typeof workflow.path
 console.log(workflow.repository.replace(/^https:\/\/github\.com\//, "") + " " + workflow.path);
 '
 
+# Prints "missing" or "unknown", a tab and the reason for each fault in the project .npmrc, given what pnpm reads from
+# it alone, what pnpm reads from everywhere, and the Publishable packages on stdin (name, tab, directory).
+readonly NPMRC_REGISTRIES_PROGRAM='
+const fs = require("fs");
+const [alone, everywhere] = process.argv.slice(1).map((file) => {
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    console.log("unknown\texpected pnpm config list to print JSON");
+    process.exit(0);
+  }
+});
+const missing = (reason) => console.log("missing\t" + reason);
+const holdsPassword = (value) => URL.canParse(value) && new URL(value).password !== "";
+const shown = (registry) => {
+  if (!URL.canParse(registry)) return "a registry that is not a URL";
+  const { protocol, host, pathname } = new URL(registry);
+  return protocol + "//" + host + pathname.replace(/\/+$/, "");
+};
+const scopeKey = (name) => (name.startsWith("@") ? name.split("/")[0] + ":registry" : "registry");
+const registryFor = (config, name) => shown(config[scopeKey(name)] || config.registry);
+
+const tokens = Object.keys(alone).filter((key) => /(^|:)(_authToken|_auth|_password|key)$/.test(key) || holdsPassword(alone[key]));
+if (tokens.length > 0) missing("the project\u0027s .npmrc holds a token (" + tokens.join(", ") + ")");
+
+for (const line of fs.readFileSync(0, "utf8").split("\n").filter(Boolean)) {
+  const [name, dir] = line.split("\t");
+  let publishConfig;
+  try {
+    publishConfig = JSON.parse(fs.readFileSync(dir + "/package.json", "utf8")).publishConfig || {};
+  } catch {
+    console.log("unknown\texpected " + dir + "/package.json to be JSON");
+    continue;
+  }
+  const mapped = registryFor(alone, name);
+  const but = ", but the project\u0027s .npmrc gives it " + mapped;
+  const named = [publishConfig[scopeKey(name)], publishConfig.registry].filter(Boolean).map(shown);
+  const other = named.find((registry) => registry !== mapped);
+  if (other) missing(name + "\u0027s publishConfig names " + other + but);
+  else if (named.length === 0 && registryFor(everywhere, name) !== mapped) missing(name + " publishes to " + registryFor(everywhere, name) + but);
+}
+'
+
 readonly ENVIRONMENT_PUT_PROGRAM='
 const text = require("fs").readFileSync(0, "utf8");
 const d = JSON.parse(text);
@@ -239,6 +282,42 @@ check_check_package_caller() {
     report ok "check-package caller: ${callers//$'\n'/, }"
   else
     report missing "check-package caller: no workflow in .github/workflows calls $WORKFLOWS_REPO/.github/workflows/check-package.yml; add it ($SETUP_DOC#2-check-packages-on-pull-requests)"
+  fi
+}
+
+# pnpm config list prints one merged configuration, so this links the project .npmrc into a directory of its own, away
+# from pnpm-workspace.yaml, and gives pnpm an empty user and global configuration.
+npmrc_alone() {
+  local dir="$scratch/npmrc-alone" variable
+  mkdir -p "$dir/project" "$dir/config"
+  : > "$dir/user.npmrc"
+  [[ ! -f .npmrc ]] || ln -sf "$PWD/.npmrc" "$dir/project/.npmrc"
+  (
+    while IFS= read -r variable; do
+      [[ ! "${variable,,}" =~ ^p?npm_config_ ]] || unset "$variable"
+    done < <(compgen -e)
+    cd "$dir/project" && npm_config_userconfig="$dir/user.npmrc" XDG_CONFIG_HOME="$dir/config" pnpm config list --json
+  )
+}
+
+check_npmrc_registries() {
+  local step=".npmrc registries" packages="" listing_error="" findings faults unknowns
+  if ! npmrc_alone > "$scratch/npmrc-alone.json" 2> /dev/null || ! pnpm config list --json > "$scratch/pnpm-config.json" 2> /dev/null; then
+    report unknown "$step: pnpm config list failed; run it in the checkout to see why"
+    return
+  fi
+  packages=$(publishable_packages) || { listing_error=$packages; packages=""; }
+  findings=$(node -e "$NPMRC_REGISTRIES_PROGRAM" "$scratch/npmrc-alone.json" "$scratch/pnpm-config.json" <<< "$packages")
+  faults=$(sed -n $'s/^missing\t//p' <<< "$findings")
+  unknowns=$(sed -n $'s/^unknown\t//p' <<< "$findings")
+  [[ -z "$listing_error" ]] || unknowns+="${unknowns:+; }$listing_error"
+  [[ -z "$faults" ]] || report missing "$step: ${faults//$'\n'/; } ($SETUP_DOC#4-keep-registries-in-the-projects-npmrc)"
+  [[ -z "$unknowns" ]] || report unknown "$step: ${unknowns//$'\n'/; }"
+  [[ -z "$faults$unknowns" ]] || return
+  if [[ -f .npmrc ]]; then
+    report ok "$step: the project's .npmrc gives every Publishable package the registry it publishes to, and holds no token"
+  else
+    report n/a "$step: no .npmrc, and every Publishable package publishes to npmjs.org"
   fi
 }
 
@@ -628,6 +707,7 @@ main() {
   fi
 
   check_check_package_caller
+  check_npmrc_registries
   check_release_caller
   check_actions_approve_prs
   check_environment

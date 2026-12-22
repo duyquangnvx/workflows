@@ -25,6 +25,18 @@ else
   printf '%s %s\n' "$name" "$*" >> "$STUB_DIR/calls.log"
 fi
 answer="$STUB_DIR/$name/$key"
+if [[ "$name $*" == "pnpm config list --json" && ! -f "$answer.code" ]]; then
+  cat "${npm_config_userconfig:-$STUB_DIR/user.npmrc}" "${XDG_CONFIG_HOME:-$STUB_DIR/config}/pnpm/auth.ini" .npmrc 2> /dev/null | node -e '
+    const settings = { registry: "https://registry.npmjs.org/" };
+    for (const line of require("fs").readFileSync(0, "utf8").split("\n").filter((l) => l.includes("="))) {
+      const at = line.indexOf("=");
+      const key = line.slice(0, at);
+      settings[key] = key.startsWith("//") ? "(protected)" : line.slice(at + 1);
+    }
+    if (process.env.pnpm_config_registry) settings.registry = process.env.pnpm_config_registry;
+    console.log(JSON.stringify(settings));'
+  exit
+fi
 if [[ ! -f "$answer.code" ]]; then
   echo "stub $name: no answer for: $*${input:+ <<< $input}" >&2
   exit 99
@@ -68,6 +80,9 @@ jobs:
     secrets:
       version-pr-token: ${{ secrets.VERSION_PR_TOKEN }}
 EOF
+  echo 'registry=https://registry.npmjs.org/' > "$repo/.npmrc"
+  mkdir -p "$repo/packages/widget"
+  echo '{"name":"@acme/widget","version":"1.0.0"}' > "$repo/packages/widget/package.json"
   answer_repo_view PUBLIC ADMIN
   answer gh "api repos/acme/widget/actions/permissions/workflow" \
     <<< '{"default_workflow_permissions":"read","can_approve_pull_request_reviews":true}'
@@ -380,25 +395,99 @@ expect_line n/a "@acme/widget: Trusted Publisher not applicable: https://gitlab.
 new_case "a package whose publishConfig names a registry other than npmjs.org needs no Trusted Publisher"
 mkdir -p "$repo/packages/widget"
 echo '{"name":"@acme/widget","publishConfig":{"registry":"https://npm.example.com/"}}' > "$repo/packages/widget/package.json"
+echo '@acme:registry=https://npm.example.com/' > "$repo/.npmrc"
 rm "$stubs/npm/$(stub_key "$PUBLISHER_FIELD").code"
 run_report
 expect_exit 0
 expect_line n/a "@acme/widget: Trusted Publisher not applicable: https://npm.example.com/ is not npmjs.org"
+
+new_case "a registry only the user's own .npmrc maps is missing from the project's"
+echo '@acme:registry=https://npm.example.com/' > "$stubs/user.npmrc"
+run_report
+expect_exit 1
+expect_line missing ".npmrc registries: @acme/widget publishes to https://npm.example.com, but the project's .npmrc gives it https://registry.npmjs.org"
+
+new_case "a registry only pnpm's environment sets is missing from the project's .npmrc"
+rm "$repo/.npmrc"
+pnpm_config_registry=https://npm.example.com/ run_report
+expect_exit 1
+expect_line missing ".npmrc registries: @acme/widget publishes to https://npm.example.com, but the project's .npmrc gives it https://registry.npmjs.org"
+
+widget_package() {
+  echo "$1" > "$repo/packages/widget/package.json"
+}
+
+new_case "an Agent CLI's publishConfig may name the .npmrc's registry, with or without its trailing slash"
+echo '@acme:registry=https://gitlab.example.com/api/v4/packages/npm' > "$repo/.npmrc"
+echo '@acme:registry=https://elsewhere.example.com/' > "$stubs/user.npmrc"
+widget_package '{"name":"@acme/widget","publishConfig":{"registry":"https://GitLab.example.com/api/v4/packages/npm/"}}'
+run_report
+expect_exit 0
+expect_line ok ".npmrc registries"
+
+new_case "a publishConfig that names another registry than the .npmrc's is missing its mapping"
+echo '@acme:registry=https://gitlab.example.com/npm/' > "$repo/.npmrc"
+widget_package '{"name":"@acme/widget","publishConfig":{"registry":"https://npm.example.com/"}}'
+run_report
+expect_exit 1
+expect_line missing ".npmrc registries: @acme/widget's publishConfig names https://npm.example.com, but the project's .npmrc gives it https://gitlab.example.com/npm"
+
+new_case "a publishConfig that names a registry for the package's scope is held to the .npmrc too"
+widget_package '{"name":"@acme/widget","publishConfig":{"@acme:registry":"https://npm.example.com/"}}'
+run_report
+expect_exit 1
+expect_line missing ".npmrc registries: @acme/widget's publishConfig names https://npm.example.com, but the project's .npmrc gives it https://registry.npmjs.org"
+
+new_case "a token in the project's .npmrc is missing its removal, naming the setting and never the token"
+echo '//npm.example.com/:_authToken=s3cret-token' >> "$repo/.npmrc"
+echo '//user.example.com/:_authToken=user-token' > "$stubs/user.npmrc"
+run_report
+expect_exit 1
+expect_line missing ".npmrc registries: the project's .npmrc holds a token (//npm.example.com/:_authToken)"
+expect_no_line missing "user.example.com"
+grep -qF s3cret-token <<< "$output" && fail "expected the token nowhere in the output"
+
+new_case "a password in a registry's URL is a token, never shown"
+echo '@acme:registry=https://me:s3cret-token@npm.example.com/' > "$repo/.npmrc"
+run_report
+expect_exit 1
+expect_line missing ".npmrc registries: the project's .npmrc holds a token (@acme:registry)"
+grep -qF s3cret-token <<< "$output" && fail "expected the token nowhere in the output"
+
+new_case "a repo without .npmrc whose packages publish to npmjs.org needs none"
+rm "$repo/.npmrc"
+run_report
+expect_exit 0
+expect_line n/a ".npmrc registries: no .npmrc, and every Publishable package publishes to npmjs.org"
+
+new_case "an .npmrc pnpm cannot read leaves the registries unknown, without showing what pnpm says"
+answer pnpm "config list --json" 1 "cannot parse s3cret-token" <<< 's3cret-token'
+run_report
+expect_exit 3
+expect_line unknown ".npmrc registries: pnpm config list failed"
+grep -qF s3cret-token <<< "$output" && fail "expected the token nowhere in the output"
+
+new_case "a package.json that is not JSON leaves the registries unknown"
+widget_package '{'
+run_report
+expect_exit 3
+expect_line unknown ".npmrc registries: expected packages/widget/package.json to be JSON"
 
 new_case "a workspace pnpm cannot list leaves its packages unknown"
 answer pnpm "-r ls --depth -1 --json" 1 "ERR_PNPM_NO_PKG_MANIFEST No package.json found" <<< ''
 run_report
 expect_exit 3
 expect_line unknown "Publishable packages: pnpm -r ls failed: ERR_PNPM_NO_PKG_MANIFEST"
+expect_line unknown ".npmrc registries: pnpm -r ls failed: ERR_PNPM_NO_PKG_MANIFEST"
 
 new_case "the report only reads"
 run_report
-if grep -vE '^(gh repo view [^ ]+ --json [a-zA-Z,]+|gh api [^ ]+|npm config get [^ ]+ --force|npm view [^ ]+ [a-zA-Z_.]+ --json --force|curl -fsS [^ ]+|pnpm -r ls --depth -1 --json)$' "$stubs/calls.log" | grep -q .; then
+if grep -vE '^(gh repo view [^ ]+ --json [a-zA-Z,]+|gh api [^ ]+|npm config get [^ ]+ --force|npm view [^ ]+ [a-zA-Z_.]+ --json --force|curl -fsS [^ ]+|pnpm -r ls --depth -1 --json|pnpm config list --json)$' "$stubs/calls.log" | grep -q .; then
   fail "expected only reads, got: $(cat "$stubs/calls.log")"
 fi
 
 new_case "an empty public repo is missing every step but the secret, which no caller asks for"
-rm "$repo/.github/workflows/check.yml" "$repo/.github/workflows/release.yml"
+rm "$repo/.github/workflows/check.yml" "$repo/.github/workflows/release.yml" "$repo/.npmrc"
 answer gh "api repos/acme/widget/actions/permissions/workflow" \
   <<< '{"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}'
 not_found "api repos/acme/widget/environments/release"
