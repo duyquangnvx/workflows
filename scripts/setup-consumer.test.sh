@@ -295,6 +295,25 @@ expect_line ok "Changesets config"
 expect_line ok "release caller settings: "
 expect_line ok "checks on the Version PR: the release caller passes version-pr-token"
 
+new_case "--help says what --apply changes, what the report cannot see, what it needs and its exit statuses"
+run_report --help
+expect_exit 0
+expect_text "Actions may create and approve pull requests; the default workflow permissions stay"
+expect_text "you as required reviewer when it has none, able to approve your own runs"
+expect_text "the token on stdin, when the release caller passes version-pr-token"
+expect_text "stops before the report, with the commands that publish it"
+expect_text "npm shows them only after a one-time password"
+expect_text "npm login is not needed"
+expect_text "The Environment a Trusted Publisher names is not checked"
+expect_text "by name only"
+expect_text "gh logged in, git, node, pnpm, npm and curl"
+expect_text "admin access"
+expect_text "0  every step is ok or n/a"
+expect_text "1  a step is missing"
+expect_text "2  it could not run, or a change --apply made failed"
+expect_text "3  no step is missing, but some could not be read"
+[[ ! -s "$stubs/calls.log" ]] || fail "expected --help to call nothing, got: $(cat "$stubs/calls.log")"
+
 new_case "a release caller whose push branches leave some out names them"
 release_caller "$(caller_json '"main"' '"with":{"environment":"release"}' "$PASSES_TOKEN")" << 'EOF'
 on:
@@ -724,7 +743,7 @@ answer gh "api repos/acme/widget/environments/release/deployment-branch-policies
   <<< '{"total_count":2,"branch_policies":[{"name":"main","type":"branch"},{"name":"release/*","type":"branch"}]}'
 run_report
 expect_exit 1
-expect_line missing "Environment release: no deployment branch policy for next"
+expect_line missing "Environment release: no deployment branch policy for next, so GitHub rejects a publish from there"
 
 new_case "the Trunk comes from the Changesets baseBranch"
 echo '{"baseBranch":"develop"}' > "$repo/.changeset/config.json"
@@ -740,7 +759,7 @@ rm "$stubs/gh/$(stub_key "api repos/acme/widget/environments/release").code"
 rm "$stubs/npm/$(stub_key "$ATTESTATIONS_FIELD").code"
 run_report
 expect_exit 0
-expect_line n/a "Environment release: not applicable in a private repo"
+expect_line n/a "Environment release: not applicable in a private repo, where merging the Version PR is the only gate"
 expect_line ok "@acme/widget: latest version published by Trusted Publishing from GitHub Actions"
 
 new_case "a repo without the secret VERSION_PR_TOKEN is missing it"
@@ -852,7 +871,7 @@ run_report
 expect_exit 1
 expect_line missing "@acme/widget: latest version not published by Trusted Publishing; add a Trusted Publisher for acme/widget, release.yml, Environment release by running this in your terminal"
 expect_text "  $PUBLIC_TRUST"
-expect_text "if you already added it, it shows here after the first Release from CI"
+expect_text "if you already added it, it shows here after the first Release from CI (https://github.com/duyquangnvx/workflows/blob/v1/docs/setup.md#add-the-trusted-publishers)"
 expect_no_writes
 
 new_case "Trusted Publishing from another repo's or workflow's provenance does not count, naming it"
