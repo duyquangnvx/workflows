@@ -215,16 +215,36 @@ usage() {
   cat << EOF
 Usage: setup-consumer.sh [--apply] [--workflow <file>]
 
-Reports each step of this Consumer's setup as ok, missing, unknown or n/a, changing nothing unless --apply.
-Run it from inside the Consumer's checkout; it reads origin, the GitHub repository and npm.
+Reports each step of this Consumer's setup as ok, missing, unknown (could not be read) or n/a.
+Run it inside the Consumer's checkout. It changes nothing unless given --apply.
 
-  --apply            first make the missing GitHub settings, then report; a package never
-                     published stops it with the commands that publish it
+Options:
+  --apply            first make the missing GitHub settings, then report (see below)
   --workflow <file>  the caller workflow that calls release.yml, in .github/workflows/
                      (default: $DEFAULT_RELEASE_WORKFLOW); its Trusted Publishers must name it
 
-Exit status: 0 when every step is ok or n/a, $EXIT_MISSING while a step is missing,
-$EXIT_UNKNOWN when none is missing but some could not be read, $EXIT_ERROR when it cannot run, such as on a usage error or without origin.
+--apply adds only what is missing, so running it again changes nothing:
+  - Actions may create and approve pull requests; the default workflow permissions stay.
+  - In a public repo, the Environment $ENVIRONMENT: the Trunk, $(join " and " "${LINE_AND_PRERELEASE_BRANCHES[@]}") as deployment
+    branches, and you as required reviewer when it has none, able to approve your own runs.
+  - The secret $SECRET: the token on stdin, when the release caller passes version-pr-token.
+At a package npm does not have yet it stops before the report, with the commands that publish it.
+
+What the report reads:
+  Trunk               baseBranch in .changeset/config.json, else $DEFAULT_TRUNK
+  secret              by name only
+  Trusted Publishers  npm shows them only after a one-time password, so this reads how each package's
+                      latest version was published; npm login is not needed.
+                      The Environment a Trusted Publisher names is not checked.
+
+Needs gh logged in, git, node, pnpm, npm and curl; npm exec fetches the yaml package.
+Reading the Actions setting and the secret, and --apply, need admin access to the repository.
+
+Exit status:
+  0  every step is ok or n/a
+  $EXIT_MISSING  a step is missing
+  $EXIT_ERROR  it could not run, or a change --apply made failed
+  $EXIT_UNKNOWN  no step is missing, but some could not be read
 EOF
 }
 
@@ -602,7 +622,7 @@ check_environment() {
   local step="Environment $ENVIRONMENT" branches=() problems=() absent=()
   local environment policies reviewers policy names branch rc listed
   if [[ "$visibility" != PUBLIC ]]; then
-    report n/a "$step: not applicable in a ${visibility,,} repo"
+    report n/a "$step: not applicable in a ${visibility,,} repo, where merging the Version PR is the only gate"
     return
   fi
   mapfile -t branches < <(deployment_branches)
@@ -631,7 +651,7 @@ check_environment() {
       for branch in "${branches[@]}"; do
         grep -qxF -- "$branch" <<< "$names" || absent+=("$branch")
       done
-      (( ${#absent[@]} == 0 )) || problems+=("no deployment branch policy for $(join ", " "${absent[@]}")")
+      (( ${#absent[@]} == 0 )) || problems+=("no deployment branch policy for $(join ", " "${absent[@]}"), so GitHub rejects a publish from there")
       ;;
   esac
   if (( ${#problems[@]} == 0 )); then
@@ -768,7 +788,7 @@ add_publisher() {
   fi
   args+=(--allow-publish --yes "$NPM_FORCE")
   printf '%s\n  %s\n%s' "add a Trusted Publisher for $want by running this in your terminal, where npm asks for its one-time password:" \
-    "${args[*]}" "         if you already added it, it shows here after the first Release from CI ($APPLY_DOC)"
+    "${args[*]}" "         if you already added it, it shows here after the first Release from CI ($SETUP_DOC#add-the-trusted-publishers)"
 }
 
 publisher_unknown() {
